@@ -325,7 +325,7 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 def _stats(entries: list[dict]) -> dict:
-    """Aggregate one agent's (or everything's) records into a summary dict."""
+    """Aggregate a group of records into a summary dict."""
     live = [e for e in entries if not e.get("cached")]
 
     def values(field: str, ceiling: float) -> list[float]:
@@ -394,19 +394,21 @@ def _stats(entries: list[dict]) -> dict:
     return summary
 
 
-def summarize(entries: list[dict]) -> dict:
-    """Totals plus a per-agent breakdown, agents sorted by spend then volume."""
-    by_agent: dict[str, list[dict]] = {}
+def summarize(entries: list[dict], by: str = "agent") -> dict:
+    """Totals and a breakdown by agent or caller, sorted by spend, volume, and name."""
+    by_caller = by == "caller"
+    groups: dict[str, list[dict]] = {}
     for e in entries:
-        by_agent.setdefault(str(e.get("agent")), []).append(e)
-    agents = {name: _stats(rows) for name, rows in by_agent.items()}
+        name = str(e.get("caller") or "(none)") if by_caller else str(e.get("agent"))
+        groups.setdefault(name, []).append(e)
+    stats = {name: _stats(rows) for name, rows in groups.items()}
     ordered = dict(
         sorted(
-            agents.items(),
+            stats.items(),
             key=lambda kv: (-kv[1]["cost_usd"], -kv[1]["dispatches"], kv[0]),
         )
     )
-    return {"total": _stats(entries), "agents": ordered}
+    return {"total": _stats(entries), "callers" if by_caller else "agents": ordered}
 
 
 def _profile(stats: dict, min_samples: int) -> dict | None:

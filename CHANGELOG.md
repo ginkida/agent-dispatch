@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `dispatch_stream(group=...)`: the same membership check and shared-context
   injection as the other dispatch tools. It was the only one without it.
+- MCP `usage_stats` exposes journal totals with day and agent filters. CLI
+  `stats --by caller` and MCP `usage_stats(by="caller")` group usage by caller,
+  including a `(none)` group for dispatches without one.
 
 ### Fixed
 - `dispatch_session` refuses a `session_id` held by a pending or running
