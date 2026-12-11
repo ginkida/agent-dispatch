@@ -114,9 +114,10 @@ class ActiveSessionJobError(Exception):
 
     def __init__(self, job: Job, age: float):
         self.job_id = job.id
-        # Name only calls that respect the reservation. dispatch_session does
-        # not check it: suggesting it here sent callers into two concurrent
-        # --resume runs of one session. dispatch_cancel is the way out when the
+        # Name only calls that wait out the reservation. dispatch_session now
+        # refuses an active session too, but suggesting it here once sent
+        # callers into two concurrent --resume runs of one session, and it
+        # still reserves nothing of its own. dispatch_cancel is the way out when the
         # job's worker is gone (a pending job is not swept for a day). The
         # text does not say "retry": a caller re-sending a request whose first
         # response was lost should collect that job's result, not run it twice.
@@ -195,33 +196,9 @@ class JobStore:
             # Both the check and publication must hold the same lock across servers.
             if job.resume_session_id:
                 now = time.time()
-                expired: list[Job] = []
-                for path in self.directory.glob("*.json"):
-                    existing = self._read(path)
-                    if (
-                        existing is not None
-                        and not existing.is_terminal()
-                        and existing.resume_session_id == job.resume_session_id
-                    ):
-                        if existing.status == "running" and self._running_is_stale(
-                            existing, now, _STALE_RUNNING_SECONDS
-                        ):
-                            continue
-                        # Same bound recover_stale uses, applied here because
-                        # recovery only runs when some server starts: without
-                        # it a job whose worker died in the queue held the
-                        # session for as long as no server restarted. The job
-                        # is failed, not merely skipped — a skipped one stays
-                        # runnable, and a worker that does reach it later
-                        # would resume the session alongside its replacement.
-                        if existing.status == "pending" and (
-                            now - existing.created_at
-                            > _STALE_RUNNING_SECONDS * self._PENDING_STALE_MULTIPLIER
-                        ):
-                            expired.append(existing)
-                            continue
-                        age = now - (existing.started_at or existing.created_at)
-                        raise ActiveSessionJobError(existing, age)
+                active, expired = self._scan_session(job.resume_session_id, now)
+                if active is not None:
+                    raise ActiveSessionJobError(*active)
                 for old in expired:
                     age = now - old.created_at
                     retired = self.fail(
@@ -239,6 +216,57 @@ class JobStore:
                             raise ActiveSessionJobError(old, age)
             self._write(job)
         return job
+
+    def _scan_session(
+        self, session_id: str, now: float
+    ) -> tuple[tuple[Job, float] | None, list[Job]]:
+        """Find the job holding *session_id*: ``((job, age) | None, expired)``.
+
+        ``expired`` lists pending jobs past the sweep bound; they do not hold
+        the session, but only ``create`` may retire them (under the lock it
+        publishes with). Callers must hold ``self._lock``.
+        """
+        expired: list[Job] = []
+        for path in self.directory.glob("*.json"):
+            existing = self._read(path)
+            if (
+                existing is None
+                or existing.is_terminal()
+                or existing.resume_session_id != session_id
+            ):
+                continue
+            if existing.status == "running" and self._running_is_stale(
+                existing, now, _STALE_RUNNING_SECONDS
+            ):
+                continue
+            # Same bound recover_stale uses, applied here because recovery only
+            # runs when some server starts: without it a job whose worker died
+            # in the queue held the session for as long as no server restarted.
+            # create() fails it rather than skipping it — a skipped one stays
+            # runnable, and a worker that does reach it later would resume the
+            # session alongside its replacement.
+            if existing.status == "pending" and (
+                now - existing.created_at > _STALE_RUNNING_SECONDS * self._PENDING_STALE_MULTIPLIER
+            ):
+                expired.append(existing)
+                continue
+            return (existing, now - (existing.started_at or existing.created_at)), expired
+        return None, expired
+
+    def active_for_session(self, session_id: str) -> tuple[Job, float] | None:
+        """The pending/running job holding *session_id* and its age, or None.
+
+        Read-only twin of the check in ``create``, for synchronous turns
+        (``dispatch_session``) that must not run ``--resume`` beside an async
+        job. It reserves nothing: a job created right after this returns None
+        can still overlap — the guard catches the common mistake (resuming a
+        session whose job is visibly active), not every interleaving.
+        """
+        if not session_id:
+            return None
+        with self._lock:
+            active, _ = self._scan_session(session_id, time.time())
+        return active
 
     def create_completed(
         self,

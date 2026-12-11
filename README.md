@@ -365,7 +365,7 @@ Disconnecting or cancelling the tool call discards pending notifications and
 stops buffering new ones. The worker still holds its concurrency slot until it
 finishes.
 
-`dispatch_stream` accepts `agent`, `task`, `context`, `caller`, `goal`, `response_format`, and `timeout_seconds`.
+`dispatch_stream` accepts `agent`, `task`, `context`, `caller`, `goal`, `response_format`, `timeout_seconds`, and `group` (same membership check and shared-context injection as `dispatch`).
 
 ### `dispatch_dialogue`
 
@@ -472,7 +472,7 @@ Async dispatch returns a `job_id` immediately. It accepts `agent`, `task`, `cont
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `group` | string | `""` | Require group membership and prepend the group's `shared_context` to `context`. An unknown group or non-member is rejected before creating a job. |
-| `session_id` | string | `""` | Continue an existing session for the same agent. A conflict returns `error` and `active_job_id`. The error gives the job's status and age and names the `dispatch_wait` / `dispatch_cancel` calls for that job. `dispatch_session` does not check this reservation, so do not use it to get around a busy session. |
+| `session_id` | string | `""` | Continue an existing session for the same agent. A conflict returns `error` and `active_job_id`. The error gives the job's status and age and names the `dispatch_wait` / `dispatch_cancel` calls for that job. `dispatch_session` refuses a session held by such a job with the same `error` and `active_job_id`; it reserves nothing itself, so do not start an async job on a session you are still resuming synchronously. |
 | `return_ref` | bool | `False` | On success, `dispatch_status` and `dispatch_wait` return `result.ref` and `result.summary` in place of `result.result`. Call `fetch_result(ref)` for the full text. Failed jobs retain their error and result. |
 
 ```

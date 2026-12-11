@@ -860,6 +860,25 @@ class TestSessionReservation:
         assert [j.id for j in store.list()] == [job.id]
         assert store.get(job.id).status == "pending"
 
+    def test_active_for_session_mirrors_create_without_side_effects(self, store: JobStore):
+        assert store.active_for_session("") is None
+        assert store.active_for_session("s1") is None
+        job = store.create("infra", "queued", resume_session_id="s1")
+        found = store.active_for_session("s1")
+        assert found is not None and found[0].id == job.id and found[1] >= 0
+        assert store.active_for_session("s2") is None
+
+        # Past the sweep bound the job no longer holds the session — and the
+        # read-only check must not retire it (only create() may).
+        job.created_at = time.time() - 25 * 3600
+        store._write(job)
+        assert store.active_for_session("s1") is None
+        assert store.get(job.id).status == "pending"
+
+        fresh = store.create("infra", "next", resume_session_id="s1")
+        store.finish(fresh.id, DispatchResult(agent="infra", success=True, result="ok"))
+        assert store.active_for_session("s1") is None
+
     def test_the_check_and_the_write_are_one_critical_section(self, store: JobStore):
         # Every submitter arrives before any record exists. If the scan ran
         # outside the lock they would all see an empty directory and all

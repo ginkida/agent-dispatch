@@ -3291,7 +3291,9 @@ class TestGroups:
                 assert stream.call_count == 2
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool", [server.dispatch_async, server.dispatch_session])
+    @pytest.mark.parametrize(
+        "tool", [server.dispatch_async, server.dispatch_session, server.dispatch_stream]
+    )
     @pytest.mark.parametrize(
         ("group", "message"), [("missing", "Unknown group"), ("shop", "not a member")]
     )
@@ -3311,6 +3313,50 @@ class TestGroups:
         stream.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_stream_injects_group_shared_context(self, tmp_path: Path):
+        config = self._cfg(tmp_path)
+        group = next(iter(config.groups))
+        agent = config.groups[group].members[0].agent
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(
+                server.runner, "dispatch_stream", return_value=_ok_dispatch_result(agent)
+            ) as stream,
+        ):
+            raw = await server.dispatch_stream(agent, "task", context="extra", group=group)
+        assert json.loads(raw)["success"] is True
+        context = stream.call_args.args[4]
+        assert context.index(config.groups[group].shared_context) < context.index("extra")
+
+    @pytest.mark.asyncio
+    async def test_session_refuses_a_session_held_by_an_async_job(self, tmp_path: Path):
+        config = self._cfg(tmp_path)
+        agent = config.groups[next(iter(config.groups))].members[0].agent
+        store = server._get_job_store()
+        held = store.mark_running(store.create(agent, "long", resume_session_id="s1").id)
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(server.runner, "dispatch") as dispatch,
+        ):
+            data = json.loads(await server.dispatch_session(agent, "more", session_id="s1"))
+            assert data["active_job_id"] == held.id
+            assert f'dispatch_wait(job_id="{held.id}")' in data["error"]
+            dispatch.assert_not_called()
+
+            # Another session, a new session, and the same one once the job
+            # is done all go through.
+            dispatch.return_value = _ok_dispatch_result(agent, session_id="s2")
+            for sid in ("s2", ""):
+                assert "error" not in json.loads(
+                    await server.dispatch_session(agent, "t", session_id=sid)
+                )
+            store.finish(held.id, _ok_dispatch_result(agent))
+            assert "error" not in json.loads(
+                await server.dispatch_session(agent, "t", session_id="s1")
+            )
+        assert dispatch.call_count == 3
+
+    @pytest.mark.asyncio
     async def test_mcp_async_session_and_wait_schemas_match_instructions(self):
         tools = {
             tool.name: tool.inputSchema["properties"] for tool in await server.mcp.list_tools()
@@ -3318,7 +3364,10 @@ class TestGroups:
         assert {"group", "session_id", "return_ref"} <= tools["dispatch_async"].keys()
         assert "group" in tools["dispatch_session"]
         assert "timeout_seconds" in tools["dispatch_wait"]
-        assert {"group", "session_id", "return_ref"}.isdisjoint(tools["dispatch_stream"])
+        assert "group" in tools["dispatch_stream"]
+        assert {"session_id", "return_ref"}.isdisjoint(tools["dispatch_stream"])
+        assert "dispatch_stream, dispatch_async" in server.mcp.instructions
+        assert "does not check" not in server.mcp.instructions
         instructions = server.mcp.instructions
         assert "dispatch_wait(job_id, timeout_seconds" in instructions
         assert "dispatch_async(agent, task, group" in instructions

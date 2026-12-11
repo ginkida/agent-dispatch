@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `dispatch_stream(group=...)`: the same membership check and shared-context
+  injection as the other dispatch tools. It was the only one without it.
+
+### Fixed
+- `dispatch_session` refuses a `session_id` held by a pending or running
+  `dispatch_async` job, with the same `error` + `active_job_id` payload as
+  `dispatch_async`. Before, it ran a second `--resume` of the session beside
+  the job. The check is read-only (`JobStore.active_for_session`, sharing the
+  scan and staleness bounds with `create`) and reserves nothing.
+
 ## [0.18.0] - 2026-11-20
 
 The background-continuation round: an async job can now continue a session,

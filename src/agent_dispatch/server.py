@@ -75,8 +75,8 @@ mcp = FastMCP(
         "- inspect_group(name) — the group's brief + members + shared facts\n"
         "- dispatch(agent, task, group=name) — agent must be a member; the "
         "group's shared_context (stack names, ids, conventions) is auto-prepended "
-        "to your context. Works on dispatch, dispatch_session, dispatch_async, and "
-        "per item in dispatch_parallel.\n\n"
+        "to your context. Works on dispatch, dispatch_session, dispatch_stream, "
+        "dispatch_async, and per item in dispatch_parallel.\n\n"
         "TIMEOUTS: pass timeout_seconds= per call for known-long tasks (no config "
         "edit needed). If a dispatch times out anyway, the error includes a "
         "session_id — resume the partial work via dispatch_session(agent, "
@@ -89,8 +89,7 @@ mcp = FastMCP(
         "- dispatch_async(agent, task, group?, session_id?, return_ref?) — "
         "start a background job and return job_id. A pending or running job for the supplied "
         "session_id is reported as an error with active_job_id: wait for that job or cancel "
-        "it. dispatch_session does not check this, so never use it on a session whose async "
-        "job is still active.\n"
+        "it. dispatch_session refuses such a session the same way.\n"
         "- dispatch_status(job_id) — check state, task and context previews, and progress\n"
         "- dispatch_wait(job_id, timeout_seconds?) — wait for completion. "
         "A wait timeout leaves the job running so you can wait again.\n"
@@ -1048,12 +1047,19 @@ async def dispatch_session(
             clamped to [10, 7200]).
         group: Group name. The agent must be a member. Its shared_context
             is prepended to the caller's context.
+
+    A session_id still held by a pending or running dispatch_async job is
+    refused with ``error`` and ``active_job_id``: two concurrent ``--resume``
+    runs of one session corrupt each other's transcript.
     """
     config = _get_config()
     if err := _validate_agent(config, agent):
         return err
     if err := _validate_group_member(config, group, agent):
         return err
+    if session_id and (active := _get_job_store().active_for_session(session_id)):
+        busy = ActiveSessionJobError(*active)
+        return _dumps({"error": str(busy), "active_job_id": busy.job_id})
 
     effective_context = _merge_group_context(config, group, context)
     agent_config = _apply_timeout(config.agents[agent], timeout_seconds)
@@ -1337,6 +1343,7 @@ async def dispatch_stream(
     response_format: str = "",
     timeout_seconds: int = 0,
     ctx: Context | None = None,
+    group: str = "",
 ) -> str:
     """Dispatch with streaming progress — see live updates as the agent works.
 
@@ -1353,11 +1360,16 @@ async def dispatch_stream(
         response_format: ``"json"`` to request structured output. Empty = text.
         timeout_seconds: One-off timeout override (0 = agent default;
             clamped to [10, 7200]).
+        group: Group name. The agent must be a member. Its shared_context
+            is prepended to the caller's context.
     """
     config = _get_config()
     if err := _validate_agent(config, agent):
         return err
+    if err := _validate_group_member(config, group, agent):
+        return err
 
+    effective_context = _merge_group_context(config, group, context)
     agent_config = _apply_timeout(config.agents[agent], timeout_seconds)
     if ctx:
         await ctx.info(f"Dispatching (stream) to {agent}: {task[:80]}...")
@@ -1386,7 +1398,7 @@ async def dispatch_stream(
                 task,
                 agent_config,
                 config.settings,
-                context or None,
+                effective_context or None,
                 on_progress,
                 caller=caller or None,
                 goal=goal or None,
