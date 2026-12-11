@@ -262,8 +262,10 @@ def load(
             continue
         try:
             entry = json.loads(line)
-        except (json.JSONDecodeError, ValueError):
-            continue  # a torn write or hand-edit must not break the report
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # A torn write or hand-edit must not break the report; a deeply
+            # nested hand-made line raises RecursionError, not a ValueError.
+            continue
         if not isinstance(entry, dict) or "agent" not in entry:
             continue
         if cutoff is not None and as_float(entry.get("t")) < cutoff:

@@ -2515,18 +2515,41 @@ class TestOutcomeReason:
         assert runner_module._outcome_reason("old\rNeed DB") == "Need DB"
 
     def test_long_whitespace_runs_stay_linear(self):
-        # `_OUTCOME_RE` opens with two adjacent `\s*` groups: unstripped, 32k
-        # spaces took ~8 s while holding the GIL. Both entry points must be fast.
+        # `_OUTCOME_RE` used adjacent whitespace quantifiers both before STATUS
+        # and after the colon: 64k spaces took 25 s and 47 s respectively while
+        # holding the GIL. Every entry point must stay linear.
         import time
 
-        hostile = "answer\n" + " " * 64_000 + "x\nSTATUS: partial"
+        spaces = " " * 64_000
+        hostile = "answer\n" + spaces + "x\nSTATUS: partial"
         started = time.monotonic()
         text, outcome = _split_outcome(hostile)
         reason = runner_module._outcome_reason(text)
-        _split_outcome(" " * 64_000 + "x")
+        _split_outcome(spaces + "x")
+        _split_outcome("answer\nSTATUS:" + spaces + "x")
+        _split_outcome("answer\n**" + spaces + "STATUS: *" + spaces + "x")
+        runner_module._outcome_reason("STATUS:" + spaces + "x")
         assert time.monotonic() - started < 1.0
         assert outcome == "partial"
         assert reason == "x"
+
+    def test_long_trailing_whitespace_keeps_the_reason(self):
+        assert runner_module._outcome_reason("Need DB access" + " " * 5000) == "Need DB access"
+
+    @pytest.mark.parametrize(
+        ("line", "expected"),
+        [
+            ("STATUS: partial", "partial"),
+            ("**STATUS: partial**", "partial"),
+            ("**Status:** done", "done"),
+            ("`STATUS: blocked`", "blocked"),
+            ("  * STATUS:  *partial*", "partial"),
+            ("STATUS: partially", None),
+            ("The STATUS: done", None),
+        ],
+    )
+    def test_rewritten_marker_regex_keeps_the_accepted_forms(self, line, expected):
+        assert _split_outcome(f"answer\n{line}")[1] == expected
 
 
 class TestBuildSystemPrompt:

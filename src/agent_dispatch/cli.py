@@ -1470,7 +1470,10 @@ def _fmt_tokens(tokens: dict[str, int]) -> str:
 @click.option("--days", default=0, type=int, help="Only count the last N days (default: all).")
 @click.option("--agent", default=None, help="Only this agent.")
 @click.option(
-    "--by", type=click.Choice(["agent", "caller"]), default="agent", show_default=True,
+    "--by",
+    type=click.Choice(["agent", "caller"]),
+    default="agent",
+    show_default=True,
     help="Group the usage breakdown.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
@@ -1492,10 +1495,19 @@ def usage_stats(days: int, agent: str | None, by: str, as_json: bool) -> None:
         # it silently — the consumer's parser is what fails. usage.py bounds
         # the values; this is the backstop that keeps the output parseable.
         try:
-            click.echo(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+            text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
         except ValueError as e:
             click.echo(json.dumps({"error": f"Usage report has a non-finite value: {e}"}))
             raise SystemExit(1) from None
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            # A hand-edited record can decode to a lone surrogate (a "\udXXX"
+            # escape). Escaped output is still valid JSON; raw output would
+            # raise inside click.echo, and UnicodeEncodeError is a ValueError,
+            # so it used to be reported as a "non-finite value".
+            text = json.dumps(report, indent=2, allow_nan=False)
+        click.echo(text)
         return
     if not entries:
         window = f" in the last {days} day(s)" if days else ""

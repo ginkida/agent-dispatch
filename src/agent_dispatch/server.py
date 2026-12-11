@@ -2504,6 +2504,10 @@ async def usage_stats(
         report = await asyncio.to_thread(summarize_journal)
     except ConfigLoadError as e:
         return _dumps({"error": str(e)})
+    except (ValueError, RecursionError) as e:
+        # e.g. AGENT_DISPATCH_USAGE_LOG pointing at "/" (Path.with_name raises
+        # ValueError). The tool answers with an envelope; it never raises.
+        return _dumps({"error": f"Could not read the usage journal: {e}"})
     try:
         return _dumps(report, indent=2, allow_nan=False)
     except ValueError as e:

@@ -38,7 +38,10 @@ _JSON_RESPONSE_FOOTER = (
 # protocol below. Tolerates markdown decoration ("**STATUS: done**") and a
 # trailing reason ("STATUS: partial — DB unreachable").
 _OUTCOME_RE = re.compile(
-    r"^\s*[*_`]*\s*STATUS\s*:\s*[*_`]*\s*(done|partial|blocked)\b(?P<rest>.*)$",
+    # One character class per gap, never adjacent `\s*` / `[*_`]*` quantifiers:
+    # those backtrack quadratically on a long whitespace run (`STATUS:` + 64k
+    # spaces took 47 s holding the GIL). Python 3.10 has no atomic groups.
+    r"^[\s*_`]*STATUS\s*:[\s*_`]*(done|partial|blocked)\b(?P<rest>.*)$",
     re.IGNORECASE,
 )
 _OUTCOME_DECOR_RE = re.compile(r"^[\s*_`.!]*$")
@@ -81,7 +84,7 @@ def _outcome_reason(text: str | None) -> str | None:
     backtrack quadratically over a long run of leading whitespace (32k spaces
     held the GIL for ~8 s). The journal keeps 160 chars, so nothing is lost.
     """
-    lines = (text or "")[-_REASON_SCAN_CHARS:].strip().splitlines()
+    lines = (text or "").rstrip()[-_REASON_SCAN_CHARS:].strip().splitlines()
     if not lines:
         return None
     last = lines[-1].strip()[:_REASON_SCAN_CHARS]

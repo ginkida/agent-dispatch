@@ -1211,6 +1211,23 @@ class TestUsageStats:
         assert message in report["error"]
 
     @pytest.mark.asyncio
+    async def test_unusable_journal_path_is_an_error_envelope(self, monkeypatch):
+        # Path("/").with_name(...) raises ValueError: the tool must answer, not raise.
+        monkeypatch.setenv("AGENT_DISPATCH_USAGE_LOG", "/")
+        report = json.loads(await server.usage_stats())
+        assert set(report) == {"error"}
+        assert "usage journal" in report["error"]
+
+    @pytest.mark.asyncio
+    async def test_deeply_nested_journal_line_is_skipped(self):
+        usage.journal_path().write_text(
+            "[" * 200_000 + "\n" + '{"t": 1, "agent": "infra", "ok": true}\n',
+            encoding="utf-8",
+        )
+        report = json.loads(await server.usage_stats())
+        assert report["total"]["dispatches"] == 1
+
+    @pytest.mark.asyncio
     async def test_disabled_logging_note_only_for_empty_report(self, tmp_path, monkeypatch):
         cfg = tmp_path / "agents.yaml"
         cfg.write_text("settings:\n  usage_log: false\n", encoding="utf-8")

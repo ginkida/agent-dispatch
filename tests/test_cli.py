@@ -2082,6 +2082,20 @@ class TestStatsCommand:
             assert "      why:        Missing data (x2)\n" in analytic
             assert "why:" not in legacy
 
+    def test_lone_surrogate_in_journal_keeps_stats_json_valid(self):
+        from agent_dispatch import usage
+
+        usage.journal_path().write_text(
+            '{"t": 1, "agent": "a", "ok": true, "caller": "c\\ud800",'
+            ' "outcome": "partial", "why": "x\\udfff"}\n',
+            encoding="utf-8",
+        )
+        result = runner.invoke(cli, ["stats", "--json"])
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.output)
+        assert report["agents"]["a"]["dispatches"] == 1
+        assert "non-finite" not in result.output
+
     def test_hand_edited_reason_cannot_drive_the_terminal(self):
         from agent_dispatch import usage
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-11
+
+The sharp-edges round: `dispatch_stream` joins groups, `dispatch_session` no
+longer resumes a session an async job holds, and the usage journal answers why
+work stopped and how often a session could have been resumed — over MCP too.
+
 ### Added
 - `dispatch_stream(group=...)`: the same membership check and shared-context
   injection as the other dispatch tools. It was the only one without it.
@@ -25,11 +31,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dispatch_async` job, with the same `error` + `active_job_id` payload as
   `dispatch_async`. Before, it ran a second `--resume` of the session beside
   the job. The check is read-only (`JobStore.active_for_session`, sharing the
-  scan and staleness bounds with `create`) and reserves nothing.
+  scan with `create`) and reserves nothing. Unlike `create`, it cannot retire a
+  pending job past the sweep bound, so such a job still blocks the session
+  until `dispatch_cancel` releases it.
 - A result whose last line was a long run of whitespace stalled the whole
   server: the STATUS-line regex backtracked quadratically (64k spaces held the
-  GIL for ~25 s, so moving the work off the event loop did not help). The line
-  is stripped before matching.
+  GIL for ~25 s, so moving the work off the event loop did not help); a
+  `STATUS:` followed by such a run took 47 s. The regex now uses one character
+  class per gap, which is linear, and the line is stripped before matching.
+- `stats --json` printed a mislabelled "non-finite value" error and exited 1
+  when a hand-edited journal record decoded to a lone surrogate; it now emits
+  escaped, valid JSON. MCP `usage_stats` returns an error envelope instead of
+  raising when the journal path is unusable, and a deeply nested journal line
+  is skipped like any other unreadable one.
 
 ## [0.18.0] - 2026-11-20
 
