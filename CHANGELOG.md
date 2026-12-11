@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP `usage_stats` exposes journal totals with day and agent filters. CLI
   `stats --by caller` and MCP `usage_stats(by="caller")` group usage by caller,
   including a `(none)` group for dispatches without one.
+- The usage journal records short reasons for partial and blocked dispatches.
+  `agent-dispatch stats` shows each agent's three most frequent reasons in text
+  and JSON when available.
+- `agent-dispatch stats` counts fresh dispatches within one hour of a session
+  for the same agent and caller and reports their spend. This is an upper bound
+  on opportunities to resume because different topics also count.
 
 ### Fixed
 - `dispatch_session` refuses a `session_id` held by a pending or running
@@ -20,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dispatch_async`. Before, it ran a second `--resume` of the session beside
   the job. The check is read-only (`JobStore.active_for_session`, sharing the
   scan and staleness bounds with `create`) and reserves nothing.
+- A result whose last line was a long run of whitespace stalled the whole
+  server: the STATUS-line regex backtracked quadratically (64k spaces held the
+  GIL for ~25 s, so moving the work off the event loop did not help). The line
+  is stripped before matching.
 
 ## [0.18.0] - 2026-11-20
 

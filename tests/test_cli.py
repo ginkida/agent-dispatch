@@ -26,10 +26,13 @@ from agent_dispatch.models import DispatchResult
 def _isolated_config(tmp_path: Path):
     """Point config at a temp file so tests don't touch the real config."""
     config_file = tmp_path / "agents.yaml"
-    with patch.dict(os.environ, {
-        "AGENT_DISPATCH_CONFIG": str(config_file),
-        "AGENT_DISPATCH_JOBS_DIR": str(tmp_path / "jobs"),
-    }):
+    with patch.dict(
+        os.environ,
+        {
+            "AGENT_DISPATCH_CONFIG": str(config_file),
+            "AGENT_DISPATCH_JOBS_DIR": str(tmp_path / "jobs"),
+        },
+    ):
         yield config_file
 
 
@@ -38,7 +41,9 @@ runner = CliRunner()
 
 class TestAdd:
     def test_name_with_trailing_newline_is_rejected_without_config_write(
-        self, tmp_path, _isolated_config,
+        self,
+        tmp_path,
+        _isolated_config,
     ):
         result = runner.invoke(cli, ["add", "agent\n", str(tmp_path), "-d", "Test"])
         assert result.exit_code == 1
@@ -682,7 +687,12 @@ class TestDoctor:
         assert report["status"] == "ok"
         assert report["issues"] == report["warnings"] == 0
         assert {check["section"] for check in report["checks"]} == {
-            "Environment", "Running servers", "Config", "MCP registration", "Agents", "Groups",
+            "Environment",
+            "Running servers",
+            "Config",
+            "MCP registration",
+            "Agents",
+            "Groups",
         }
         assert all(check["status"] == "ok" for check in report["checks"])
         assert "проект" in result.output
@@ -750,9 +760,16 @@ class TestDoctor:
     def test_bad_server_timestamp_is_not_shown_as_uptime(self, started):
         with (
             patch("agent_dispatch.cli.shutil.which", return_value=None),
-            patch("agent_dispatch.servers.live_servers", return_value=[{
-                "pid": 123, "version": "0.1.0", "started_at": started,
-            }]),
+            patch(
+                "agent_dispatch.servers.live_servers",
+                return_value=[
+                    {
+                        "pid": 123,
+                        "version": "0.1.0",
+                        "started_at": started,
+                    }
+                ],
+            ),
         ):
             result = runner.invoke(cli, ["doctor", "--json"])
         report = json.loads(result.output, parse_constant=pytest.fail)
@@ -1232,7 +1249,8 @@ class TestJobsCommands:
     @pytest.mark.parametrize("as_json", [False, True])
     def test_agent_and_status_filters_apply_before_limit(self, jobs_env, as_json):
         wanted = jobs_env.create_completed(
-            "removed-agent", "проверить сервис",
+            "removed-agent",
+            "проверить сервис",
             DispatchResult(agent="removed-agent", success=True, result="готово", cost_usd=0.03),
         )
         jobs_env.create("removed-agent", "still pending")
@@ -1259,10 +1277,18 @@ class TestJobsCommands:
         progress = [f"шаг {i}" for i in range(20)]
         jobs_env.update_progress(job.id, progress)
         output = "результат\n" * 1000
-        jobs_env.finish(job.id, DispatchResult(
-            agent="infra", success=True, result=output, session_id="session-123",
-            outcome="partial", hint="Continue the session", cost_usd=0.01,
-        ))
+        jobs_env.finish(
+            job.id,
+            DispatchResult(
+                agent="infra",
+                success=True,
+                result=output,
+                session_id="session-123",
+                outcome="partial",
+                hint="Continue the session",
+                cost_usd=0.01,
+            ),
+        )
         result = runner.invoke(cli, ["job", job.id, "--json"])
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
@@ -1872,7 +1898,8 @@ class TestStartupTrims:
         assert "[WARN] claude CLI predates --strict-mcp-config" in result.output
         # Run the commands it prints; afterwards the warnings must be gone.
         remedies = [
-            line.strip() for line in result.output.splitlines()
+            line.strip()
+            for line in result.output.splitlines()
             if line.strip().startswith("agent-dispatch update proj")
         ]
         assert len(remedies) == 2
@@ -2019,15 +2046,82 @@ class TestDoctorProtocolProbe:
 
 
 class TestStatsCommand:
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_reasons_and_recent_sessions_are_reported(self, as_json):
+        from agent_dispatch import usage
+
+        usage.journal_path().write_text(
+            '{"t": 1, "agent": "analytic", "ok": true, "caller": "x", "sid": "s",'
+            ' "outcome": "partial", "why": "Missing data"}\n'
+            '{"t": 2, "agent": "analytic", "ok": true, "caller": "x", "cost": 0.25,'
+            ' "outcome": "blocked", "why": "missing data"}\n'
+            '{"t": 3, "agent": "legacy", "ok": true, "outcome": "partial"}\n',
+            encoding="utf-8",
+        )
+        result = runner.invoke(cli, ["stats", *(["--json"] if as_json else [])])
+        assert result.exit_code == 0, result.output
+        if as_json:
+            report = json.loads(result.output, parse_constant=pytest.fail)
+            assert report["total"]["fresh_after_session"] == {"n": 1, "cost": 0.25}
+            assert report["agents"]["analytic"]["fresh_after_session"] == {
+                "n": 1,
+                "cost": 0.25,
+            }
+            assert report["agents"]["analytic"]["reasons"] == [{"reason": "Missing data", "n": 2}]
+            assert "reasons" not in report["agents"]["legacy"]
+            assert "fresh_after_session" not in report["agents"]["legacy"]
+        else:
+            totals, per_agent = result.output.split("Per agent\n")
+            assert (
+                "  resumable?:  1 fresh dispatches within 1h of a session with the same "
+                "agent+caller ($0.25)"
+            ) in totals
+            assert "upper bound" in totals and "different topics" in totals
+            assert result.output.count("resumable?:") == 1
+            analytic, legacy = per_agent.split("legacy")
+            assert "      why:        Missing data (x2)\n" in analytic
+            assert "why:" not in legacy
+
+    def test_hand_edited_reason_cannot_drive_the_terminal(self):
+        from agent_dispatch import usage
+
+        usage.journal_path().write_text(
+            '{"t": 1, "agent": "a", "ok": true, "outcome": "partial",'
+            ' "why": "\\u001b[2Jwiped\\nnext"}\n',
+            encoding="utf-8",
+        )
+        result = runner.invoke(cli, ["stats"])
+        assert result.exit_code == 0, result.output
+        assert "\x1b" not in result.output
+        assert "why:        [2Jwiped next (x1)" in result.output
+
     def _seed_tokens(self):
         from agent_dispatch import usage
 
-        usage.record("analytic", ok=True, cost_usd=0.5,
-                     tokens={"in": 36000, "cr": 372000, "cw": 192000, "out": 155000,
-                             "model": "claude-fable-5-2"})
-        usage.record("analytic", ok=True, cost_usd=0.5,
-                     tokens={"in": 36000, "cr": 372000, "cw": 192000, "out": 155000,
-                             "model": "claude-fable-5-2"})
+        usage.record(
+            "analytic",
+            ok=True,
+            cost_usd=0.5,
+            tokens={
+                "in": 36000,
+                "cr": 372000,
+                "cw": 192000,
+                "out": 155000,
+                "model": "claude-fable-5-2",
+            },
+        )
+        usage.record(
+            "analytic",
+            ok=True,
+            cost_usd=0.5,
+            tokens={
+                "in": 36000,
+                "cr": 372000,
+                "cw": 192000,
+                "out": 155000,
+                "model": "claude-fable-5-2",
+            },
+        )
         usage.record("analytic", ok=False, tokens={"model": "cheap"})
         usage.record("legacy", ok=True)
 
@@ -2035,9 +2129,10 @@ class TestStatsCommand:
         self._seed_tokens()
         result = runner.invoke(cli, ["stats"])
         assert result.exit_code == 0, result.output
-        assert result.output.count(
-            "tokens:     in 1.2M (cache read 62%, cache write 32%), out 310k"
-        ) == 2
+        assert (
+            result.output.count("tokens:     in 1.2M (cache read 62%, cache write 32%), out 310k")
+            == 2
+        )
         assert "model:      claude-fable-5-2 +1 more" in result.output
         legacy = result.output.split("legacy", 1)[1]
         assert "tokens:" not in legacy and "model:" not in legacy
@@ -2048,8 +2143,11 @@ class TestStatsCommand:
         assert result.exit_code == 0, result.output
         report = json.loads(result.output, parse_constant=pytest.fail)
         assert report["total"]["tokens"] == {
-            "input": 72000, "output": 310000, "cache_read": 744000,
-            "cache_write": 384000, "records": 2,
+            "input": 72000,
+            "output": 310000,
+            "cache_read": 744000,
+            "cache_write": 384000,
+            "records": 2,
         }
         assert report["total"]["cache_read_share"] == 0.62
         assert report["total"]["models"] == {"claude-fable-5-2": 2, "cheap": 1}
@@ -2121,9 +2219,10 @@ class TestStatsCommand:
         # A fresh install is exactly when a script first pipes this somewhere.
         result = runner.invoke(cli, ["stats", "--json"])
         assert result.exit_code == 0
-        report = json.loads(result.output)
+        report = json.loads(result.output, parse_constant=pytest.fail)
         assert report["agents"] == {}
         assert report["total"]["dispatches"] == 0
+        assert "fresh_after_session" not in report["total"]
 
     def test_a_corrupt_record_does_not_crash_the_report(self):
         from agent_dispatch import usage

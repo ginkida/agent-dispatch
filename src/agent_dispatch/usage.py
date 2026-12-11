@@ -58,6 +58,7 @@ _PROFILE_TAIL_BYTES = 128 * 1024
 
 _CALLER_MAX_CHARS = 60
 _SESSION_ID_MAX_CHARS = 64
+_REASON_MAX_CHARS = 160
 
 # Plausibility ceilings for journal numbers. A dispatch is capped at 7200 s by
 # `timeout_seconds`, and no single run costs a million dollars; these are far
@@ -118,6 +119,7 @@ def record(
     duration_ms: int | None = None,
     num_turns: int | None = None,
     outcome: str | None = None,
+    reason: str | None = None,
     error_type: str | None = None,
     cached: bool = False,
     caller: str | None = None,
@@ -147,6 +149,9 @@ def record(
             entry["turns"] = int(num_turns)
         if outcome:
             entry["outcome"] = str(outcome)[:20]
+        if outcome in ("partial", "blocked") and isinstance(reason, str):
+            if why := printable(reason)[:_REASON_MAX_CHARS]:
+                entry["why"] = why
         if error_type:
             entry["err"] = str(error_type)[:40]
         if cached:
@@ -171,9 +176,12 @@ def record(
         if session_id and isinstance(session_id, str):
             entry["sid"] = session_id[:_SESSION_ID_MAX_CHARS]
         line = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        if len(line) > _MAX_LINE_BYTES:  # pragma: no cover - fields are capped above
-            # Atomicity beats completeness: drop the optional text fields rather
-            # than emit a write that another process could interleave with.
+        # Keep the append atomic by dropping optional text, starting with the reason.
+        if len(line) > _MAX_LINE_BYTES and entry.pop("why", None) is not None:
+            line = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+                "utf-8"
+            )
+        if len(line) > _MAX_LINE_BYTES:
             entry.pop("caller", None)
             line = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
             if len(line) > _MAX_LINE_BYTES:
@@ -355,7 +363,10 @@ def _stats(entries: list[dict]) -> dict:
             errors[e["err"]] = errors.get(e["err"], 0) + 1
         measured = False
         for key, field in (
-            ("in", "input"), ("out", "output"), ("cr", "cache_read"), ("cw", "cache_write"),
+            ("in", "input"),
+            ("out", "output"),
+            ("cr", "cache_read"),
+            ("cw", "cache_write"),
         ):
             value = e.get(key)
             if isinstance(value, bool):
@@ -397,6 +408,69 @@ def _stats(entries: list[dict]) -> dict:
     return summary
 
 
+def printable(text: str) -> str:
+    """Free-form agent text made safe for one terminal line.
+
+    Control characters (ESC sequences can clear or rewrite the screen) and
+    lone surrogates (which would make the whole record unencodable) become
+    spaces; whitespace runs collapse to one space.
+    """
+    cleaned = "".join(
+        ch if ch.isprintable() and not 0xD800 <= ord(ch) <= 0xDFFF else " " for ch in text
+    )
+    return " ".join(cleaned.split())
+
+
+def _top_reasons(entries: list[dict]) -> list[dict]:
+    counts: dict[str, tuple[str, int, tuple[float, int]]] = {}
+    for index, entry in enumerate(entries):
+        reason = entry.get("why")
+        if not isinstance(reason, str):
+            continue
+        key = reason.lower()[:80].strip()
+        if not key:
+            continue
+        seen = (as_float(entry.get("t"), default=-math.inf), index)
+        first, n, latest = counts.get(key, (reason, 0, seen))
+        counts[key] = (first, n + 1, max(latest, seen))
+    ranked = sorted(counts.values(), key=lambda item: (item[1], item[2]), reverse=True)
+    return [{"reason": reason, "n": n} for reason, n, _ in ranked[:3]]
+
+
+def _fresh_after_session_costs(entries: list[dict]) -> list[float]:
+    """Costs of fresh dispatches that followed a session of the same agent+caller.
+
+    Keyed by (agent, caller), so the same function serves a per-agent group, a
+    per-caller group and the totals: every group holds all rows of each pair it
+    contains. Unmeasured runs count with cost 0.
+    """
+    dated = ((as_float(entry.get("t"), default=math.nan), entry) for entry in entries)
+    chronological = sorted(
+        ((t, entry) for t, entry in dated if math.isfinite(t)), key=lambda row: row[0]
+    )
+    last_session: dict[tuple[str, str], float] = {}
+    costs: list[float] = []
+    for t, entry in chronological:
+        caller = entry.get("caller")
+        if not isinstance(caller, str) or not caller:
+            continue
+        key = (str(entry.get("agent")), caller)
+        earlier = last_session.get(key)
+        if (
+            earlier is not None
+            and 0 <= t - earlier <= 3600
+            and not entry.get("cached")
+            and "cum" not in entry
+        ):
+            cost = as_float(entry.get("cost"))
+            costs.append(cost if 0 <= cost < _MAX_PLAUSIBLE_COST_USD else 0.0)
+        # Update after matching so a dispatch can never match its own session id.
+        sid = entry.get("sid")
+        if isinstance(sid, str) and sid:
+            last_session[key] = t
+    return costs
+
+
 def summarize(entries: list[dict], by: str = "agent") -> dict:
     """Totals and a breakdown by agent or caller, sorted by spend, volume, and name."""
     by_caller = by == "caller"
@@ -404,14 +478,24 @@ def summarize(entries: list[dict], by: str = "agent") -> dict:
     for e in entries:
         name = str(e.get("caller") or "(none)") if by_caller else str(e.get("agent"))
         groups.setdefault(name, []).append(e)
-    stats = {name: _stats(rows) for name, rows in groups.items()}
+    total = _stats(entries)
+    stats = {}
+    for name, rows in groups.items():
+        group = _stats(rows)
+        if reasons := _top_reasons(rows):
+            group["reasons"] = reasons
+        if costs := _fresh_after_session_costs(rows):
+            group["fresh_after_session"] = {"n": len(costs), "cost": math.fsum(costs)}
+        stats[name] = group
+    if fresh := _fresh_after_session_costs(entries):
+        total["fresh_after_session"] = {"n": len(fresh), "cost": math.fsum(fresh)}
     ordered = dict(
         sorted(
             stats.items(),
             key=lambda kv: (-kv[1]["cost_usd"], -kv[1]["dispatches"], kv[0]),
         )
     )
-    return {"total": _stats(entries), "callers" if by_caller else "agents": ordered}
+    return {"total": total, "callers" if by_caller else "agents": ordered}
 
 
 def _profile(stats: dict, min_samples: int) -> dict | None:

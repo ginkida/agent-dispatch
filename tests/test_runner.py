@@ -2488,6 +2488,47 @@ class TestSplitOutcome:
         assert _split_outcome("STATUS: done") == ("", "done")
 
 
+class TestOutcomeReason:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Earlier line\nSTATUS: partial — DB unreachable\n\n", "DB unreachable"),
+            ("Earlier line\n**Status: blocked – - : *. Need access. **", "Need access."),
+            ("Earlier line\n  > ### - `_Need approval_`  \n\nSTATUS: partial", "Need approval"),
+            ("STATUS: blocked", None),
+            ("Earlier line\nSTATUS: partial — : - **", None),
+            ("***\nSTATUS: partial", None),
+            (" \t\n", None),
+        ],
+    )
+    def test_uses_the_last_line_of_the_result_after_splitting_outcome(self, raw, expected):
+        text, _ = _split_outcome(raw)
+        assert runner_module._outcome_reason(text) == expected
+
+    def test_missing_result(self):
+        assert runner_module._outcome_reason(None) is None
+
+    def test_unicode_line_breaks_split_lines(self):
+        # U+2028 / CR are line breaks too; joining across them would make one
+        # reason group as several.
+        assert runner_module._outcome_reason("old Need DB") == "Need DB"
+        assert runner_module._outcome_reason("old\rNeed DB") == "Need DB"
+
+    def test_long_whitespace_runs_stay_linear(self):
+        # `_OUTCOME_RE` opens with two adjacent `\s*` groups: unstripped, 32k
+        # spaces took ~8 s while holding the GIL. Both entry points must be fast.
+        import time
+
+        hostile = "answer\n" + " " * 64_000 + "x\nSTATUS: partial"
+        started = time.monotonic()
+        text, outcome = _split_outcome(hostile)
+        reason = runner_module._outcome_reason(text)
+        _split_outcome(" " * 64_000 + "x")
+        assert time.monotonic() - started < 1.0
+        assert outcome == "partial"
+        assert reason == "x"
+
+
 class TestBuildSystemPrompt:
     def setup_method(self):
         self.agent = AgentConfig(directory="/tmp", description="test")
@@ -2636,6 +2677,7 @@ class TestOutcomeThroughDispatch:
         result = dispatch("infra", "hello", self.agent, self.settings)
         assert result.success and result.result == "plain answer"
         assert result.outcome == "blocked" and "BLOCKED" in result.hint
+        assert usage.load()[0]["why"] == "plain answer"
 
     @patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude")
     @patch("agent_dispatch.runner.subprocess.Popen")
@@ -2647,6 +2689,7 @@ class TestOutcomeThroughDispatch:
         assert "--append-system-prompt" in cmd
         assert result.outcome == "partial" and result.result == "half"
         assert "PARTIAL" in result.hint
+        assert usage.load()[0]["why"] == "half"
 
     @patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude")
     @patch("agent_dispatch.runner._run_captured")
@@ -2806,6 +2849,18 @@ class TestUsageJournaling:
         assert entry["turns"] == 3
         assert entry["outcome"] == "done"
         assert entry["caller"] == "taylor"
+        assert "why" not in entry
+
+    @patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude")
+    @patch("agent_dispatch.runner._run_captured")
+    def test_journals_reason_from_kept_status_line(self, mock_run, _which):
+        text = "Ran three checks.\n**STATUS: partial — DB  unreachable**"
+        mock_run.return_value = subprocess.CompletedProcess([], 0, _ok_stdout(result=text), "")
+        result = dispatch("infra", "hello", self.agent, self.settings)
+        (entry,) = usage.load()
+        assert entry["why"] == "DB unreachable"
+        assert result.result == text
+        assert "why" not in result.model_dump() and "reason" not in result.model_dump()
 
     @patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude")
     @patch("agent_dispatch.runner._run_captured")

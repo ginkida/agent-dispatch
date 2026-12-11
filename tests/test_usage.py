@@ -86,6 +86,47 @@ class TestRecord:
         # Absent fields are omitted rather than written as null.
         assert "err" not in entry and "cached" not in entry and "caller" not in entry
 
+    def test_partial_and_blocked_reasons_are_normalized_and_capped(self):
+        usage.record("a", ok=True, outcome="partial", reason=" \tNeed\u00a0DB\n  access  ")
+        usage.record("a", ok=True, outcome="blocked", reason="界" * 200)
+        partial, blocked = usage.load()
+        assert partial["why"] == "Need DB access"
+        assert blocked["why"] == "界" * usage._REASON_MAX_CHARS
+        assert usage._REASON_MAX_CHARS == 160
+
+    def test_reason_control_chars_and_surrogates_are_neutralized(self):
+        # ESC sequences would rewrite the `stats` screen; a lone surrogate would
+        # make json-encode fail and lose the WHOLE record, not just "why".
+        usage.record("a", ok=True, outcome="partial", reason="\x1b[2Jred\x07 x\ud800y")
+        (entry,) = usage.load()
+        assert entry["why"] == "[2Jred x y"
+
+    @pytest.mark.parametrize(
+        ("outcome", "reason"),
+        [("done", "Finished"), (None, "Unknown"), ("partial", " \t\n"), ("blocked", None)],
+    )
+    def test_reasons_are_omitted_without_an_unfinished_outcome_and_text(self, outcome, reason):
+        usage.record("a", ok=True, outcome=outcome, reason=reason)
+        (entry,) = usage.load()
+        assert "why" not in entry
+
+    def test_oversize_record_drops_reason_before_caller(self):
+        # JSON escaping of control characters can make a capped record oversize.
+        usage.record(
+            "\0" * 100,
+            ok=True,
+            outcome="partial",
+            reason="\0" * 160,
+            caller="界" * 60,
+            error_type="\0" * 40,
+            tokens={"model": "\0" * 60},
+            session_id="\0" * 64,
+        )
+        assert len(usage.journal_path().read_bytes()) <= usage._MAX_LINE_BYTES
+        (entry,) = usage.load()
+        assert "why" not in entry
+        assert entry["caller"] == "界" * 60
+
     def test_journal_is_owner_only(self):
         usage.record("infra", ok=True)
         assert usage.journal_path().stat().st_mode & 0o777 == 0o600
@@ -181,6 +222,84 @@ class TestRotation:
 
 
 class TestSummarize:
+    def test_per_agent_reasons_group_by_prefix_and_rank_by_count_then_recency(self):
+        first = "Access needed " + "X" * 70 + " first"
+        duplicate = first[:80].lower() + " another detail"
+        report = usage.summarize(
+            [
+                {"t": 3, "agent": "a", "why": first},
+                {"t": 10, "agent": "a", "why": "Need context"},
+                {"t": 5, "agent": "a", "why": "Tool denied"},
+                {"t": 2, "agent": "a", "why": "Need approval"},
+                {"t": 4, "agent": "a", "why": duplicate},
+                {"t": 6, "agent": "a", "why": " TOOL DENIED "},
+                {"t": 7, "agent": "a", "why": "tool denied"},
+                {"t": 8, "agent": "b", "why": "Need approval"},
+                {"t": 9, "agent": "c", "why": ["invalid"]},
+                {"t": 10, "agent": "c"},
+            ]
+        )
+        assert report["agents"]["a"]["reasons"] == [
+            {"reason": "Tool denied", "n": 3},
+            {"reason": first, "n": 2},
+            {"reason": "Need context", "n": 1},
+        ]
+        assert report["agents"]["b"]["reasons"] == [{"reason": "Need approval", "n": 1}]
+        assert "reasons" not in report["agents"]["c"]
+        assert "reasons" not in report["total"]
+
+    def test_fresh_dispatch_window_matches_only_an_earlier_session_for_the_pair(self):
+        pair = {"agent": "a", "caller": "x"}
+        report = usage.summarize(
+            [
+                {**pair, "t": "3700", "cost": "0.25"},  # exactly 3600s, journal order shuffled
+                {**pair, "t": 100, "sid": "s1", "cost": 8},
+                {**pair, "t": 100, "cost": "broken"},  # same second, after the session
+                {**pair, "t": 99, "cost": 8},  # before any session
+                {**pair, "t": 3701, "cost": 8},
+                {**pair, "t": 101, "cached": True, "cost": 8},
+                {**pair, "t": 101, "cum": None, "cost": 8},  # key presence is enough
+                {**pair, "t": 101, "caller": "", "cost": 8},
+                {**pair, "t": 101, "caller": "y", "cost": 8},
+                {**pair, "t": "garbage", "sid": "bad-anchor", "cost": 8},
+                {**pair, "t": "NaN", "cost": 8},
+                {"agent": "a", "t": 101, "cost": 8},
+                {"agent": "b", "caller": "x", "t": 101, "cost": 8},
+                {"agent": "b", "caller": "x", "t": 200, "sid": "s2", "cum": 9},
+                {"agent": "b", "caller": "x", "t": 201, "cost": 0.75},
+                {"agent": "c", "caller": "x", "t": 201, "cost": 8},
+            ]
+        )
+        assert report["total"]["fresh_after_session"] == {"n": 3, "cost": 1.0}
+        assert report["agents"]["a"]["fresh_after_session"] == {"n": 2, "cost": 0.25}
+        assert report["agents"]["b"]["fresh_after_session"] == {"n": 1, "cost": 0.75}
+        assert "fresh_after_session" not in report["agents"]["c"]
+
+    def test_fresh_dispatch_window_pairs_by_agent_when_grouped_by_caller(self):
+        # A caller group mixes agents: agent b's session must not open a window
+        # for agent a's dispatch, and the totals must not depend on the grouping.
+        rows = [
+            {"agent": "b", "caller": "x", "t": 100, "sid": "s1", "cost": 1},
+            {"agent": "a", "caller": "x", "t": 200, "sid": "s2", "cost": 2},
+            {"agent": "a", "caller": "x", "t": 300, "cost": 0.5},
+            {"agent": "b", "caller": "y", "t": 400, "cost": 4},
+        ]
+        by_caller = usage.summarize(rows, by="caller")
+        assert by_caller["callers"]["x"]["fresh_after_session"] == {"n": 1, "cost": 0.5}
+        assert "fresh_after_session" not in by_caller["callers"]["y"]
+        assert by_caller["total"] == usage.summarize(rows)["total"]
+
+    def test_fresh_dispatch_window_ignores_bad_anchors_and_omits_zero_matches(self):
+        pair = {"agent": "a", "caller": "x"}
+        report = usage.summarize(
+            [
+                {**pair, "t": "garbage", "sid": "bad-anchor"},
+                {**pair, "t": 1, "cost": 3},
+            ]
+        )
+        assert "fresh_after_session" not in report["total"]
+        assert "fresh_after_session" not in report["agents"]["a"]
+
     def test_mixed_token_history_counts_only_measured_live_records(self):
         report = usage.summarize(
             [
