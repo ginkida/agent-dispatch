@@ -3418,6 +3418,26 @@ class TestGroups:
         assert dispatch.call_count == 3
 
     @pytest.mark.asyncio
+    async def test_session_resume_survives_an_unusable_jobs_dir(self, tmp_path: Path, monkeypatch):
+        # No async job can hold a session when the jobs dir is unusable, so a
+        # synchronous resume (also the timeout-recovery path) must still run.
+        blocker = tmp_path / "file"
+        blocker.write_text("x")
+        monkeypatch.setenv("AGENT_DISPATCH_JOBS_DIR", str(blocker / "jobs"))
+        monkeypatch.setattr(server, "_job_store", None, raising=False)
+        config = self._cfg(tmp_path)
+        agent = config.groups[next(iter(config.groups))].members[0].agent
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(
+                server.runner, "dispatch", return_value=_ok_dispatch_result(agent, session_id="s1")
+            ) as dispatch,
+        ):
+            data = json.loads(await server.dispatch_session(agent, "more", session_id="s1"))
+        assert "error" not in data
+        dispatch.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_mcp_async_session_and_wait_schemas_match_instructions(self):
         tools = {
             tool.name: tool.inputSchema["properties"] for tool in await server.mcp.list_tools()

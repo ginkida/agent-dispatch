@@ -149,7 +149,7 @@ Members reference agents by name; membership is many-to-many (a shared gateway c
 
 **`inspect_group(name)`** — one group's full brief: `description`, the complete `shared_context`, and the member list. For a deep dive on a specific member, call `inspect_agent(member)` — `inspect_group` deliberately stays a cheap membership readout.
 
-Pass `group=` to `dispatch`, `dispatch_session`, `dispatch_async`, or an item in `dispatch_parallel`. The agent must be a member of the group. The group’s `shared_context` goes before the caller’s context.
+Pass `group=` to `dispatch`, `dispatch_session`, `dispatch_stream`, `dispatch_async`, or an item in `dispatch_parallel`. The agent must be a member of the group. The group’s `shared_context` goes before the caller’s context.
 
 ```python
 # From the shop-web codebase, hand the deploy to the infra gateway.

@@ -261,11 +261,20 @@ class JobStore:
         job. It reserves nothing: a job created right after this returns None
         can still overlap — the guard catches the common mistake (resuming a
         session whose job is visibly active), not every interleaving.
+
+        A pending job past the sweep bound still counts here: ``create``
+        replaces one only after failing it, and this check cannot fail
+        anything, so skipping it would let its worker — if it is alive after
+        all — resume the session beside this turn. The error names
+        ``dispatch_cancel``, which releases it.
         """
         if not session_id:
             return None
+        now = time.time()
         with self._lock:
-            active, _ = self._scan_session(session_id, time.time())
+            active, expired = self._scan_session(session_id, now)
+        if active is None and expired:
+            active = (expired[0], now - expired[0].created_at)
         return active
 
     def create_completed(

@@ -1057,9 +1057,17 @@ async def dispatch_session(
         return err
     if err := _validate_group_member(config, group, agent):
         return err
-    if session_id and (active := _get_job_store().active_for_session(session_id)):
-        busy = ActiveSessionJobError(*active)
-        return _dumps({"error": str(busy), "active_job_id": busy.job_id})
+    if session_id:
+        # Off the event loop: the scan takes the cross-process job lock, which a
+        # worker may hold through a slow write. An unusable jobs dir means no
+        # async job can hold the session, so it must not block a sync turn.
+        try:
+            active = await asyncio.to_thread(_get_job_store().active_for_session, session_id)
+        except OSError:
+            active = None
+        if active:
+            busy = ActiveSessionJobError(*active)
+            return _dumps({"error": str(busy), "active_job_id": busy.job_id})
 
     effective_context = _merge_group_context(config, group, context)
     agent_config = _apply_timeout(config.agents[agent], timeout_seconds)
@@ -2470,7 +2478,10 @@ async def dispatch_gc(
 @mcp.tool()
 @_io_guard
 async def usage_stats(
-    days: int = 0, agent: str = "", by: str = "agent", ctx: Context | None = None,
+    days: int = 0,
+    agent: str = "",
+    by: str = "agent",
+    ctx: Context | None = None,
 ) -> str:
     """Report dispatch spend, durations, outcomes, and token usage from the journal.
 
