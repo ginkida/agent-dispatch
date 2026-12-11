@@ -1517,6 +1517,8 @@ def usage_stats(days: int, agent: str | None, by: str, as_json: bool) -> None:
     click.echo()
     click.echo(click.style(f"Per {by}", bold=True))
     for name, st in report[f"{by}s"].items():
+        # Caller labels are free text: keep control characters from breaking rows.
+        name = "".join(ch if ch.isprintable() else "?" for ch in name)
         head = (
             f"  {click.style(name, bold=True):<24} {st['dispatches']:>4} "
             f"{'run ' if st['dispatches'] == 1 else 'runs'}  "

@@ -223,7 +223,10 @@ def _read_tail(path: Path, max_bytes: int) -> list[str]:
             raw = fh.read()
     except OSError:
         return []
-    lines = raw.decode("utf-8", errors="replace").splitlines()
+    # Split on "\n" only: json.dumps writes U+2028/U+2029 and other Unicode
+    # line breaks literally inside strings, and splitlines() would cut a
+    # record carrying one in a caller label into two unparseable halves.
+    lines = raw.decode("utf-8", errors="replace").split("\n")
     if partial and lines:
         lines = lines[1:]  # the seek landed mid-record
     return lines

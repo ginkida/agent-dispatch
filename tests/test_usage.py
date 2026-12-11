@@ -27,25 +27,42 @@ class TestRecord:
 
         monkeypatch.setattr(os, "write", capture)
         usage.record(
-            "界" * 500, ok=False, caller="界" * 500, outcome="界" * 200,
+            "界" * 500,
+            ok=False,
+            caller="界" * 500,
+            outcome="界" * 200,
             error_type="界" * 200,
-            tokens={"in": 0, "out": 12, "cr": 999999999999, "cw": 42,
-                    "model": "界" * 500, "other": "ignore"},
+            tokens={
+                "in": 0,
+                "out": 12,
+                "cr": 999999999999,
+                "cw": 42,
+                "model": "界" * 500,
+                "other": "ignore",
+            },
         )
         (entry,) = usage.load()
         assert {key: entry[key] for key in ("in", "out", "cr", "cw", "model")} == {
-            "in": 0, "out": 12, "cr": 999999999999, "cw": 42, "model": "界" * 60,
+            "in": 0,
+            "out": 12,
+            "cr": 999999999999,
+            "cw": 42,
+            "model": "界" * 60,
         }
         assert "other" not in entry
         assert len(writes) == 1
         assert len(writes[0]) <= usage._MAX_LINE_BYTES
         assert len(writes[0]) < 4096
 
-    @pytest.mark.parametrize("value", ["2", "abc", -1, -0.5, None, True, 1e400,
-                                      float("nan"), 10**12, 10**400, [], {}])
+    @pytest.mark.parametrize(
+        "value", ["2", "abc", -1, -0.5, None, True, 1e400, float("nan"), 10**12, 10**400, [], {}]
+    )
     def test_invalid_tokens_do_not_lose_the_dispatch_record(self, value):
-        usage.record("a", ok=True, tokens={"in": value, "out": value,
-                                         "cr": value, "cw": value, "model": value})
+        usage.record(
+            "a",
+            ok=True,
+            tokens={"in": value, "out": value, "cr": value, "cw": value, "model": value},
+        )
         (entry,) = usage.load()
         assert not set(entry) & {"in", "out", "cr", "cw"}
         assert entry.get("model") == (value[:60] if isinstance(value, str) else None)
@@ -165,18 +182,44 @@ class TestRotation:
 
 class TestSummarize:
     def test_mixed_token_history_counts_only_measured_live_records(self):
-        report = usage.summarize([
-            {"agent": "a", "ok": True, "cost": 0.5},  # older CLI
-            {"agent": "a", "ok": True, "in": 100, "out": 20, "cr": 600, "cw": 300,
-             "model": "main"},
-            {"agent": "a", "ok": False, "in": 50, "out": 10, "cr": 300, "cw": 150,
-             "model": "main"},
-            {"agent": "b", "ok": True, "out": 7, "model": "cheap"},
-            {"agent": "a", "ok": True, "cached": True, "in": 999, "cr": 999,
-             "model": "ignored"},
-        ])
+        report = usage.summarize(
+            [
+                {"agent": "a", "ok": True, "cost": 0.5},  # older CLI
+                {
+                    "agent": "a",
+                    "ok": True,
+                    "in": 100,
+                    "out": 20,
+                    "cr": 600,
+                    "cw": 300,
+                    "model": "main",
+                },
+                {
+                    "agent": "a",
+                    "ok": False,
+                    "in": 50,
+                    "out": 10,
+                    "cr": 300,
+                    "cw": 150,
+                    "model": "main",
+                },
+                {"agent": "b", "ok": True, "out": 7, "model": "cheap"},
+                {
+                    "agent": "a",
+                    "ok": True,
+                    "cached": True,
+                    "in": 999,
+                    "cr": 999,
+                    "model": "ignored",
+                },
+            ]
+        )
         assert report["total"]["tokens"] == {
-            "input": 150, "output": 37, "cache_read": 900, "cache_write": 450, "records": 3,
+            "input": 150,
+            "output": 37,
+            "cache_read": 900,
+            "cache_write": 450,
+            "records": 3,
         }
         assert report["total"]["cache_read_share"] == 0.6
         assert report["total"]["models"] == {"main": 2, "cheap": 1}
@@ -184,16 +227,37 @@ class TestSummarize:
         assert report["agents"]["b"]["tokens"]["output"] == 7
         assert "cache_read_share" not in report["agents"]["b"]
 
-    @pytest.mark.parametrize("value", ["abc", None, True, False, -1, -0.5, float("nan"),
-                                      float("inf"), 1e308, 10**12, 10**400, [], {}])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "abc",
+            None,
+            True,
+            False,
+            -1,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            1e308,
+            10**12,
+            10**400,
+            [],
+            {},
+        ],
+    )
     def test_corrupt_tokens_cannot_poison_statistics(self, value):
-        report = usage.summarize([
-            {"agent": "a", "in": value, "out": value, "cr": value, "cw": value,
-             "model": []},
-            {"agent": "a", "in": 10, "out": 20, "cr": 60, "cw": 30, "model": "m"},
-        ])
+        report = usage.summarize(
+            [
+                {"agent": "a", "in": value, "out": value, "cr": value, "cw": value, "model": []},
+                {"agent": "a", "in": 10, "out": 20, "cr": 60, "cw": 30, "model": "m"},
+            ]
+        )
         assert report["total"]["tokens"] == {
-            "input": 10, "output": 20, "cache_read": 60, "cache_write": 30, "records": 1,
+            "input": 10,
+            "output": 20,
+            "cache_read": 60,
+            "cache_write": 30,
+            "records": 1,
         }
         assert report["total"]["cache_read_share"] == 0.6
         assert report["total"]["models"] == {"m": 1}
@@ -202,17 +266,27 @@ class TestSummarize:
     def test_disk_numbers_are_coerced_and_zero_is_a_measurement(self):
         total = usage.summarize([{"agent": "a", "in": "0", "out": "42"}])["total"]
         assert total["tokens"] == {
-            "input": 0, "output": 42, "cache_read": 0, "cache_write": 0, "records": 1,
+            "input": 0,
+            "output": 42,
+            "cache_read": 0,
+            "cache_write": 0,
+            "records": 1,
         }
         assert "cache_read_share" not in total
 
     def test_share_is_rounded_and_invalid_fields_do_not_drop_valid_siblings(self):
-        total = usage.summarize([
-            {"agent": "a", "in": 1, "cr": 1, "cw": 1, "out": "broken"},
-        ])["total"]
+        total = usage.summarize(
+            [
+                {"agent": "a", "in": 1, "cr": 1, "cw": 1, "out": "broken"},
+            ]
+        )["total"]
         assert total["cache_read_share"] == 0.333
         assert total["tokens"] == {
-            "input": 1, "output": 0, "cache_read": 1, "cache_write": 1, "records": 1,
+            "input": 1,
+            "output": 0,
+            "cache_read": 1,
+            "cache_write": 1,
+            "records": 1,
         }
 
     def test_old_and_model_only_records_do_not_invent_tokens(self):
@@ -287,10 +361,18 @@ class TestSummarize:
 class TestProfiles:
     def test_tokens_and_models_do_not_expand_discovery_profiles(self):
         for _ in range(3):
-            usage.record("a", ok=True, duration_ms=1000, cost_usd=0.2,
-                         tokens={"in": 10, "cr": 60, "cw": 30, "out": 20, "model": "m"})
+            usage.record(
+                "a",
+                ok=True,
+                duration_ms=1000,
+                cost_usd=0.2,
+                tokens={"in": 10, "cr": 60, "cw": 30, "out": 20, "model": "m"},
+            )
         assert usage.profiles()["a"] == {
-            "dispatches": 3, "median_seconds": 1.0, "p90_seconds": 1.0, "median_cost_usd": 0.2,
+            "dispatches": 3,
+            "median_seconds": 1.0,
+            "p90_seconds": 1.0,
+            "median_cost_usd": 0.2,
         }
 
     def _record_runs(self, agent: str, n: int, ms: int = 60000) -> None:
@@ -513,3 +595,12 @@ class TestCorruptFieldsNeverRaise:
         assert total["cost_usd"] == 0.25
         assert total["max_cost_usd"] == 0.25
         assert total["max_ms"] == total["p90_ms"] == total["median_ms"] == 2000
+
+
+def test_a_unicode_line_separator_in_a_caller_keeps_the_record(tmp_path):
+    from agent_dispatch import usage
+
+    path = tmp_path / "usage.jsonl"
+    usage.record("infra", ok=True, cost_usd=4.0, caller="a b", path=path)
+    entries = usage.load(path=path)
+    assert [e["caller"] for e in entries] == ["a b"]

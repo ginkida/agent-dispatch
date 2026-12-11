@@ -2488,8 +2488,8 @@ async def usage_stats(
     days=0 uses the full retained reporting window. An empty agent includes all
     agents. Group by agent (default) or caller.
     """
-    if days < 0:
-        return _dumps({"error": f"days must be >= 0 (got {days})."})
+    if not 0 <= days <= 36500:
+        return _dumps({"error": f"days must be between 0 and 36500 (got {days})."})
     if by not in ("agent", "caller"):
         return _dumps({"error": "by must be agent or caller."})
 

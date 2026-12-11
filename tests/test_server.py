@@ -1199,7 +1199,11 @@ class TestUsageStats:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("kwargs", "message"),
-        [({"days": -1}, "days must be >= 0"), ({"by": "model"}, "agent or caller")],
+        [
+            ({"days": -1}, "between 0 and 36500"),
+            ({"days": 10**310}, "between 0 and 36500"),
+            ({"by": "model"}, "agent or caller"),
+        ],
     )
     async def test_invalid_arguments_are_json_errors(self, kwargs, message):
         report = json.loads(await server.usage_stats(**kwargs))
