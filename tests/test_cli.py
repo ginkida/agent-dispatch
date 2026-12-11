@@ -2142,6 +2142,37 @@ class TestStatsCommand:
         assert set(report["agents"]) == {"gitlab"}
         assert report["total"]["cached_hits"] == 1
 
+    def test_caller_text_uses_the_same_rows_as_agent_text(self):
+        from agent_dispatch import usage
+
+        usage.record("infra", ok=True, caller="ops", cost_usd=0.5, duration_ms=1_000)
+        usage.record("db", ok=True, cached=True)
+        result = runner.invoke(cli, ["stats", "--by", "caller"])
+        assert result.exit_code == 0, result.output
+        assert "Per caller\n" in result.output
+        assert "Per agent" not in result.output
+        assert "  ops" in result.output
+        assert "1 run   $  0.5000" in result.output
+        assert "  (none)" in result.output
+        assert "1 cached" in result.output
+
+    def test_caller_json_respects_agent_filter(self):
+        from agent_dispatch import usage
+
+        usage.record("infra", ok=True, caller="ops", cost_usd=0.5)
+        usage.record("db", ok=True, caller="ops", cost_usd=1.0)
+        result = runner.invoke(cli, ["stats", "--by", "caller", "--agent", "infra", "--json"])
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.output)
+        assert set(report) == {"total", "callers"}
+        assert report["callers"] == {"ops": report["total"]}
+        assert report["total"]["cost_usd"] == 0.5
+
+    def test_invalid_grouping_is_rejected_by_click(self):
+        result = runner.invoke(cli, ["stats", "--by", "model"])
+        assert result.exit_code == 2
+        assert "Invalid value for '--by'" in result.output
+
     def test_days_window_filters_old_records(self):
         import time as _time
 

@@ -247,6 +247,36 @@ class TestSummarize:
     def test_agents_are_ordered_by_spend(self):
         assert list(usage.summarize(self._sample())["agents"]) == ["infra", "db"]
 
+    def test_caller_groups_cross_agents_and_sort_by_spend_volume_then_name(self):
+        entries = [
+            {"agent": "a", "caller": "z", "cost": 0.2},
+            {"agent": "a", "caller": "b", "cost": 0.2},
+            {"agent": "a", "caller": "team", "ok": True, "cost": 0.2},
+            {"agent": "b", "caller": "team", "err": "timeout"},
+            {"agent": "b", "caller": "top", "cost": 0.3},
+            {"agent": "a"},
+            {"agent": "b", "caller": "", "cached": True},
+        ]
+        report = usage.summarize(entries, by="caller")
+        assert list(report) == ["total", "callers"]
+        callers = report["callers"]
+        assert list(callers) == ["top", "team", "b", "z", "(none)"]
+        assert callers["team"]["dispatches"] == 2
+        assert callers["team"]["errors"] == {"timeout": 1}
+        assert callers["(none)"]["dispatches"] == 1
+        assert callers["(none)"]["cached_hits"] == 1
+        assert report["total"] == usage.summarize(entries)["total"]
+
+    def test_default_report_preserves_serialized_agent_shape(self):
+        entries = [{"agent": "a", "caller": "team", "ok": True}]
+        expected = (
+            '{"total": {"dispatches": 1, "cached_hits": 0, "ok": 1, "failed": 0, '
+            '"cost_usd": 0.0}, "agents": {"a": {"dispatches": 1, "cached_hits": 0, '
+            '"ok": 1, "failed": 0, "cost_usd": 0.0}}}'
+        )
+        assert json.dumps(usage.summarize(entries)) == expected
+        assert json.dumps(usage.summarize(entries, by="agent")) == expected
+
     def test_cached_hits_do_not_pollute_durations_or_cost(self):
         report = usage.summarize([{"t": 1, "agent": "a", "ok": True, "cached": True}])
         assert report["total"]["dispatches"] == 0

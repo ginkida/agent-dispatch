@@ -446,6 +446,22 @@ Remove an agent from config.
 
 View cache hit rate and size, or clear all cached results.
 
+### `usage_stats`
+
+Read totals and a breakdown of dispatch spend, durations, outcomes, failures,
+and token usage from the [usage journal](#usage-journal--what-your-fleet-actually-costs).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `days` | integer | `0` | Only count the last N days. Use `0` for the full retained reporting window. |
+| `agent` | string | `""` | Filter by agent name. Leave empty to include all agents. |
+| `by` | string | `"agent"` | Group by `agent` or `caller`. |
+
+The JSON response includes `total` and either `agents` or `callers`, ordered by
+spend, then live dispatch count, then name. Calls without a caller appear
+under `"(none)"` in `callers`. An empty report includes a `note` when
+`settings.usage_log` is false.
+
 ### Result references — `return_ref` + `fetch_result`
 
 For dispatches whose result text is large (audits, log dumps, code searches), passing the full text back inflates the calling agent's context. Use `return_ref=True` to get just a small reference instead:
@@ -659,17 +675,19 @@ Per agent
       done 12  |  1 cached
 ```
 
-`--agent NAME` narrows it, `--json` emits the same report as JSON.
+`--agent NAME` narrows it, `--by caller` groups the breakdown by caller, and
+`--json` emits the report as JSON. The MCP tool `usage_stats` accepts the
+same filters and grouping.
 The text's `in` includes uncached input, cache reads, and cache writes; its
 percentages use that combined input. JSON keeps those counts separate in
 `tokens: {input, output, cache_read, cache_write, records}`, adds
 `cache_read_share` rounded to three decimals when total input is nonzero,
 and counts dispatches by primary model in `models`. `records` counts live
 dispatches with valid token measurements; older records and cache hits do
-not dilute the share. Each agent's text shows its most frequent model and
+not dilute the share. Each row shows its most frequent model and
 how many other models were recorded. Runs that fail or reach the spend cap
 still contribute their reported usage. Token telemetry is journal-only:
-tool responses, job files, and discovery's `typical` block stay compact.
+dispatch responses, job files, and discovery's `typical` block stay compact.
 
 The journal is what makes three other things work: the `typical` block in
 `list_agents` / `inspect_agent`, the timeout error naming a value derived from
@@ -789,7 +807,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model (including the `bypassP
 | `agent-dispatch group <add\|list\|inspect\|update\|remove>` | Manage [groups](#groups) — cross-project working sets of agents |
 | `agent-dispatch describe <name>` | Show full configuration for one agent (tri-state tools, project files) |
 | `agent-dispatch test <name> [task] [--stream]` | Test an agent with a dispatch (`--stream` for live progress) |
-| `agent-dispatch stats [--days N --agent X --json]` | What dispatches cost: spend, durations, outcomes and failures per agent |
+| `agent-dispatch stats [--days N --agent X --by agent\|caller --json]` | Dispatch spend, durations, outcomes and failures by agent or caller |
 | `agent-dispatch doctor [--json --strict]` | Diagnose installation, stale servers, MCP registration, agent health, and group membership; `--strict` also fails on warnings |
 | `agent-dispatch jobs [--status STATUS --agent NAME --limit N --json]` | List recent job summaries, including results stored with `return_ref` |
 | `agent-dispatch job <id> [--json]` | Show one job; `--json` exports the full record without truncation |

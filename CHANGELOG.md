@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- MCP `usage_stats` exposes journal totals with day and agent filters. CLI
+  `stats --by caller` and MCP `usage_stats(by="caller")` group usage by caller,
+  including a `(none)` group for dispatches without one.
+
 ## [0.18.0] - 2026-11-20
 
 The background-continuation round: an async job can now continue a session,

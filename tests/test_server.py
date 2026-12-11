@@ -1169,6 +1169,67 @@ class TestCacheTools:
             assert result["enabled"] is False
 
 
+class TestUsageStats:
+    @pytest.mark.asyncio
+    async def test_reads_and_summarizes_filtered_journal_off_the_event_loop(self, monkeypatch):
+        usage.journal_path().write_text(
+            '{"t": 1, "agent": "infra", "ok": true, "caller": "old"}\n',
+            encoding="utf-8",
+        )
+        usage.record("infra", ok=True, caller="команда", cost_usd=0.5)
+        usage.record("db", ok=True, caller="db caller", cost_usd=1.0)
+        event_loop_thread = threading.get_ident()
+
+        def off_loop(fn):
+            def check(*args, **kwargs):
+                assert threading.get_ident() != event_loop_thread
+                return fn(*args, **kwargs)
+
+            return check
+
+        monkeypatch.setattr(usage, "load", off_loop(usage.load))
+        monkeypatch.setattr(usage, "summarize", off_loop(usage.summarize))
+        raw = await server.usage_stats(days=7, agent="infra", by="caller")
+        report = json.loads(raw, parse_constant=pytest.fail)
+        assert "команда" in raw
+        assert report["callers"] == {"команда": report["total"]}
+        assert report["total"]["dispatches"] == 1
+        assert report["total"]["cost_usd"] == 0.5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [({"days": -1}, "days must be >= 0"), ({"by": "model"}, "agent or caller")],
+    )
+    async def test_invalid_arguments_are_json_errors(self, kwargs, message):
+        report = json.loads(await server.usage_stats(**kwargs))
+        assert set(report) == {"error"}
+        assert message in report["error"]
+
+    @pytest.mark.asyncio
+    async def test_disabled_logging_note_only_for_empty_report(self, tmp_path, monkeypatch):
+        cfg = tmp_path / "agents.yaml"
+        cfg.write_text("settings:\n  usage_log: false\n", encoding="utf-8")
+        monkeypatch.setenv("AGENT_DISPATCH_CONFIG", str(cfg))
+        report = json.loads(await server.usage_stats())
+        assert report["agents"] == {}
+        assert report["total"]["dispatches"] == 0
+        assert "settings.usage_log" in report["note"]
+
+        usage.record("infra", ok=True, cost_usd=0.5)
+        report = json.loads(await server.usage_stats())
+        assert report["agents"] == {"infra": report["total"]}
+        assert report["total"]["cost_usd"] == 0.5
+        assert "note" not in report
+
+    @pytest.mark.asyncio
+    async def test_nonfinite_value_yields_a_json_error(self):
+        report = {"total": {"cost_usd": float("nan")}, "agents": {}}
+        with patch.object(usage, "summarize", return_value=report):
+            raw = await server.usage_stats()
+        assert "non-finite" in json.loads(raw, parse_constant=pytest.fail)["error"]
+
+
 # ---------------------------------------------------------------------------
 # Async dispatch tests
 # ---------------------------------------------------------------------------
@@ -3535,8 +3596,8 @@ class TestBrokenConfigSurface:
     async def test_tools_are_still_registered(self):
         # functools.wraps must keep the signature FastMCP introspects intact.
         tools = await server.mcp.list_tools()
-        assert len(tools) == 21
-        assert {"list_agents", "dispatch", "update_agent"} <= {t.name for t in tools}
+        assert len(tools) == 22
+        assert {"list_agents", "dispatch", "update_agent", "usage_stats"} <= {t.name for t in tools}
 
 
 class TestReturnRefOnCacheHit:

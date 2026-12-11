@@ -227,7 +227,7 @@ def _config_guard(
     return _io_guard(wrapper)
 
 
-def _dumps(payload: Any, indent: int | None = None) -> str:
+def _dumps(payload: Any, indent: int | None = None, *, allow_nan: bool = True) -> str:
     """Serialize a tool response. Same as ``json.dumps`` but never escapes non-ASCII.
 
     ``json.dumps`` defaults to ``ensure_ascii=True``, which rewrites every
@@ -255,11 +255,11 @@ def _dumps(payload: Any, indent: int | None = None) -> str:
     raises" at the one place no guard can catch it. Falling back to the escaped
     form costs ~13 µs on the largest realistic payload and keeps that contract.
     """
-    text = json.dumps(payload, indent=indent, ensure_ascii=False)
+    text = json.dumps(payload, indent=indent, ensure_ascii=False, allow_nan=allow_nan)
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
-        return json.dumps(payload, indent=indent)
+        return json.dumps(payload, indent=indent, allow_nan=allow_nan)
     return text
 
 
@@ -2451,8 +2451,40 @@ async def dispatch_gc(
 
 
 # ---------------------------------------------------------------------------
-# Cache tools
+# Usage and cache tools
 # ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+@_io_guard
+async def usage_stats(
+    days: int = 0, agent: str = "", by: str = "agent", ctx: Context | None = None,
+) -> str:
+    """Report dispatch spend, durations, outcomes, and token usage from the journal.
+
+    days=0 uses the full retained reporting window. An empty agent includes all
+    agents. Group by agent (default) or caller.
+    """
+    if days < 0:
+        return _dumps({"error": f"days must be >= 0 (got {days})."})
+    if by not in ("agent", "caller"):
+        return _dumps({"error": "by must be agent or caller."})
+
+    def summarize_journal() -> dict:
+        entries = usage.load(days=days, agent=agent or None)
+        report = usage.summarize(entries, by=by)
+        if not entries and not _get_config().settings.usage_log:
+            report["note"] = "Usage logging is disabled (settings.usage_log is false)."
+        return report
+
+    try:
+        report = await asyncio.to_thread(summarize_journal)
+    except ConfigLoadError as e:
+        return _dumps({"error": str(e)})
+    try:
+        return _dumps(report, indent=2, allow_nan=False)
+    except ValueError as e:
+        return _dumps({"error": f"Usage report has a non-finite value: {e}"})
 
 
 @mcp.tool()

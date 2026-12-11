@@ -1460,9 +1460,13 @@ def _fmt_tokens(tokens: dict[str, int]) -> str:
 @cli.command("stats")
 @click.option("--days", default=0, type=int, help="Only count the last N days (default: all).")
 @click.option("--agent", default=None, help="Only this agent.")
+@click.option(
+    "--by", type=click.Choice(["agent", "caller"]), default="agent", show_default=True,
+    help="Group the usage breakdown.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
-def usage_stats(days: int, agent: str | None, as_json: bool) -> None:
-    """Show what dispatches actually cost: spend, durations, outcomes per agent."""
+def usage_stats(days: int, agent: str | None, by: str, as_json: bool) -> None:
+    """Show dispatch spend, durations, and outcomes by agent or caller."""
     from . import usage
 
     if days < 0:
@@ -1470,7 +1474,7 @@ def usage_stats(days: int, agent: str | None, as_json: bool) -> None:
         raise SystemExit(1)
 
     entries = usage.load(days=days, agent=agent)
-    report = usage.summarize(entries)
+    report = usage.summarize(entries, by=by)
     if as_json:
         # Always valid JSON, including the empty case — a caller piping this
         # into a parser must not get prose on a fresh install, which is
@@ -1511,8 +1515,8 @@ def usage_stats(days: int, agent: str | None, as_json: bool) -> None:
         click.echo(click.style(f"  failures:   {_fmt_counts(total['errors'])}", fg="yellow"))
 
     click.echo()
-    click.echo(click.style("Per agent", bold=True))
-    for name, st in report["agents"].items():
+    click.echo(click.style(f"Per {by}", bold=True))
+    for name, st in report[f"{by}s"].items():
         head = (
             f"  {click.style(name, bold=True):<24} {st['dispatches']:>4} "
             f"{'run ' if st['dispatches'] == 1 else 'runs'}  "
