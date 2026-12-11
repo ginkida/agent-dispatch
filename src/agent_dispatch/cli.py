@@ -883,8 +883,7 @@ def group_remove(name: str) -> None:
 
 
 _PERMISSION_HINT = (
-    "    Your user needs read access to the file and search (x) access to every "
-    "parent directory."
+    "    Your user needs read access to the file and search (x) access to every parent directory."
 )
 
 
@@ -925,9 +924,7 @@ def _doctor_load_config(
     return config, ("ok", f"Config: {cp} ({n} {'agent' if n == 1 else 'agents'})", [])
 
 
-def _protocol_flag_verdict(
-    config: DispatchConfig | None, cp: Path
-) -> tuple[str, str, list[str]]:
+def _protocol_flag_verdict(config: DispatchConfig | None, cp: Path) -> tuple[str, str, list[str]]:
     """Severity of a claude CLI without --append-system-prompt, given the config.
 
     The runner sends that flag only when there is something to append: the
@@ -938,10 +935,14 @@ def _protocol_flag_verdict(
     """
     head = "claude CLI predates --append-system-prompt"
     if config is None:
-        return "warn", f"{head}: dispatches that need it will fail", [
-            "    Config could not be loaded, so whether dispatches send it is unknown.",
-            "    Upgrade claude to use the dispatch protocol.",
-        ]
+        return (
+            "warn",
+            f"{head}: dispatches that need it will fail",
+            [
+                "    Config could not be loaded, so whether dispatches send it is unknown.",
+                "    Upgrade claude to use the dispatch protocol.",
+            ],
+        )
     protocol = config.settings.dispatch_protocol
     instructed = [name for name, a in config.agents.items() if a.instructions.strip()]
     if not protocol and not instructed:
@@ -989,12 +990,14 @@ def _trim_flag_verdicts(
         if supported is True:
             verdicts.append(("ok", f"claude CLI supports {flag} (used by {', '.join(names)})", []))
         elif supported is False:
-            verdicts.append((
-                "warn",
-                f"claude CLI predates {flag}: dispatches to {', '.join(names)} will fail",
-                ["    Upgrade claude (recommended), or stop sending the flag:"]
-                + [f"      agent-dispatch update {name} {undo}" for name in names],
-            ))
+            verdicts.append(
+                (
+                    "warn",
+                    f"claude CLI predates {flag}: dispatches to {', '.join(names)} will fail",
+                    ["    Upgrade claude (recommended), or stop sending the flag:"]
+                    + [f"      agent-dispatch update {name} {undo}" for name in names],
+                )
+            )
         else:
             verdicts.append(("warn", f"Could not run `claude --help` to check {flag} support", []))
     return verdicts
@@ -1186,12 +1189,18 @@ def doctor(as_json: bool, strict: bool) -> None:
     issues = counters["issues"]
     warnings = counters["warnings"]
     if as_json:
-        click.echo(json.dumps({
-            "schema_version": 1,
-            "status": "fail" if issues else "warn" if warnings else "ok",
-            **counters,
-            "checks": checks,
-        }, ensure_ascii=False, indent=2))
+        click.echo(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "fail" if issues else "warn" if warnings else "ok",
+                    **counters,
+                    "checks": checks,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         if issues or (strict and warnings):
             raise SystemExit(1)
         return
@@ -1509,6 +1518,12 @@ def usage_stats(days: int, agent: str | None, as_json: bool) -> None:
         click.echo(f"  outcomes:   {_fmt_counts(total['outcomes'])}")
     if total.get("errors"):
         click.echo(click.style(f"  failures:   {_fmt_counts(total['errors'])}", fg="yellow"))
+    if resumable := total.get("fresh_after_session"):
+        click.echo(
+            f"  resumable?:  {resumable['n']} fresh dispatches within 1h of a session with "
+            f"the same agent+caller (${resumable['cost']:.2f}) "
+            "(upper bound, including different topics)"
+        )
 
     click.echo()
     click.echo(click.style("Per agent", bold=True))
@@ -1538,6 +1553,10 @@ def usage_stats(days: int, agent: str | None, as_json: bool) -> None:
             detail.append(f"{st['cached_hits']} cached")
         if detail:
             click.echo(f"      {'  |  '.join(detail)}")
+        for item in st.get("reasons", []):
+            # A hand-edited journal can carry anything; record() sanitizes, this re-checks.
+            why = usage.printable(str(item["reason"]))[: usage._REASON_MAX_CHARS]
+            click.echo(f"      why:        {why} (x{item['n']})")
 
     click.echo()
     click.echo(f"Journal: {usage.journal_path()}")

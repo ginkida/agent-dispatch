@@ -42,6 +42,8 @@ _OUTCOME_RE = re.compile(
     re.IGNORECASE,
 )
 _OUTCOME_DECOR_RE = re.compile(r"^[\s*_`.!]*$")
+# How much of a result `_outcome_reason` looks at (see its docstring).
+_REASON_SCAN_CHARS = 2000
 
 
 def _split_outcome(text: str) -> tuple[str, str | None]:
@@ -58,7 +60,9 @@ def _split_outcome(text: str) -> tuple[str, str | None]:
         return text, None
     stripped = text.rstrip()
     nl = stripped.rfind("\n")
-    last = stripped[nl + 1 :]
+    # lstrip first: the regex's leading `\s*...\s*` backtracks quadratically
+    # over a long whitespace run when the line is not a STATUS marker.
+    last = stripped[nl + 1 :].lstrip()
     m = _OUTCOME_RE.match(last)
     if not m:
         return text, None
@@ -67,6 +71,26 @@ def _split_outcome(text: str) -> tuple[str, str | None]:
         return text, outcome
     body = stripped[:nl].rstrip() if nl >= 0 else ""
     return body, outcome
+
+
+def _outcome_reason(text: str | None) -> str | None:
+    """Extract a reason from the final line left by ``_split_outcome``.
+
+    Only a bounded tail is scanned and the line is stripped and capped before any
+    regex runs: ``_OUTCOME_RE`` opens with two adjacent ``\\s*`` groups, which
+    backtrack quadratically over a long run of leading whitespace (32k spaces
+    held the GIL for ~8 s). The journal keeps 160 chars, so nothing is lost.
+    """
+    lines = (text or "")[-_REASON_SCAN_CHARS:].strip().splitlines()
+    if not lines:
+        return None
+    last = lines[-1].strip()[:_REASON_SCAN_CHARS]
+    if marker := _OUTCOME_RE.match(last):
+        reason = re.sub(r"^[\s—–:*.\-]+", "", marker["rest"])
+        return reason.removesuffix("**").rstrip() or None
+    # Match from the first to the last character outside the edge decoration.
+    reason = re.search(r"[^\s*_#>`-](?:.*[^\s*_#>`-])?", last)
+    return reason.group() if reason else None
 
 
 def _outcome_hint(agent_name: str, outcome: str | None, session_id: str | None) -> str | None:
@@ -653,6 +677,11 @@ def _journaled(fn: Callable) -> Callable:
         if getattr(settings, "usage_log", True) and kwargs.get("_use_session_flag", True):
             try:
                 wall_ms = int((time.monotonic() - started) * 1000)
+                reason = (
+                    _outcome_reason(result.result)
+                    if result.outcome in ("partial", "blocked")
+                    else None
+                )
                 usage.record(
                     agent_name,
                     ok=result.success,
@@ -663,6 +692,7 @@ def _journaled(fn: Callable) -> Callable:
                     duration_ms=result.duration_ms if result.duration_ms is not None else wall_ms,
                     num_turns=result.num_turns,
                     outcome=result.outcome,
+                    reason=reason,
                     error_type=result.error_type,
                     caller=kwargs.get("caller"),
                     tokens=result.token_usage,

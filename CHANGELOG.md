@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The usage journal records short reasons for partial and blocked dispatches.
+  `agent-dispatch stats` shows each agent's three most frequent reasons in text
+  and JSON when available.
+- `agent-dispatch stats` counts fresh dispatches within one hour of a session
+  for the same agent and caller and reports their spend. This is an upper bound
+  on opportunities to resume because different topics also count.
+
+### Fixed
+- A result whose last line was a long run of whitespace stalled the whole
+  server: the STATUS-line regex backtracked quadratically (64k spaces held the
+  GIL for ~25 s, so moving the work off the event loop did not help). The line
+  is stripped before matching.
+
 ## [0.18.0] - 2026-11-20
 
 The background-continuation round: an async job can now continue a session,

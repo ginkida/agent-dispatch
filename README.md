@@ -632,7 +632,9 @@ Config is reloaded on every tool call — add agents without restarting.
 Every dispatch appends one line to `~/.config/agent-dispatch/usage.jsonl`
 (override with `AGENT_DISPATCH_USAGE_LOG`): agent, success, cost, duration,
 turns, `outcome`, error type, caller, plus token counts and the model when the
-CLI reports them. Token fields are `in` (uncached input), `out` (output),
+CLI reports them. Partial and blocked results can also record a `why` excerpt
+from the last result line, with whitespace collapsed and a 160-character cap.
+Token fields are `in` (uncached input), `out` (output),
 `cr` (cache read), and `cw` (cache write). `model` is the highest-cost model
 in that dispatch's `modelUsage` (first on ties or when no cost is reported).
 Cache hits are recorded too, flagged
@@ -647,12 +649,14 @@ Usage (last 7 day(s))
   duration:   median 87s, p90 2m40s, max 10m00s
   outcomes:   blocked 1, done 27, partial 3
   failures:   timeout 1, usage_limit 1
+  resumable?:  4 fresh dispatches within 1h of a session with the same agent+caller ($1.18) (upper bound, including different topics)
 
 Per agent
   analytic           18 runs  $  8.9441  median  2m04s  p90  2m51s
       tokens:     in 800k (cache read 62%, cache write 35%), out 210k
       model:      claude-fable-5-2 +1 more
       done 15, partial 3
+      why:        Awaiting warehouse access (x2)
   gitlab             12 runs  $  3.7949  median    60s  p90    86s
       tokens:     in 400k (cache read 62%, cache write 35%), out 100k
       model:      claude-fable-5-2
@@ -660,6 +664,20 @@ Per agent
 ```
 
 `--agent NAME` narrows it, `--json` emits the same report as JSON.
+
+Each agent's `why` lines show up to three reasons, most frequent first, with
+ties ordered by the latest occurrence. To group reasons, stats lowercases the
+text, takes the first 80 characters, and trims surrounding whitespace. It
+displays the original text from the first record in each group. JSON includes
+these as `reasons` entries with `reason` and `n`.
+
+The `resumable?` line counts uncached dispatches without `cum` that followed
+a journaled session ID for the same agent and nonempty caller within one hour.
+This is an upper bound because different topics also count, and some resumed
+calls lack `cum` when the journal has no cost baseline. JSON adds
+`fresh_after_session` to the totals and matching agents, with `n` for the count
+and `cost` for the recorded spend in dollars.
+
 The text's `in` includes uncached input, cache reads, and cache writes; its
 percentages use that combined input. JSON keeps those counts separate in
 `tokens: {input, output, cache_read, cache_write, records}`, adds
