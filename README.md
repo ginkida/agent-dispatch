@@ -181,6 +181,7 @@ One-shot task delegation. Results are cached — identical requests within TTL r
 | `summary_chars` | int | no | Max chars of result text to include in the ref response (default 500). |
 | `timeout_seconds` | int | no | One-off timeout override for this call (0 = agent's configured timeout; clamped to 10–7200). No config edit needed for known-long tasks. |
 | `group` | string | no | Group name (from `list_groups`). The agent must be a member; the group's `shared_context` (member-facing facts) is auto-prepended to `context`. Empty = plain dispatch. See [Groups](#groups). |
+| `session_id` | string | no | Continue an earlier session of this agent, exactly as `dispatch_session` does: never cached, refused while another turn of the session is running. |
 
 ```python
 # Call — recommended form (always include caller and goal)
@@ -267,7 +268,7 @@ Check container logs for recent errors related to the scheduler service
 - a denied tool or a missing thing is something to report, not something to stop on — finish everything else that is possible;
 - its time budget is about the agent's timeout (and its spend cap, if one is set) — scope the work to fit; a complete partial answer beats an unfinished perfect one;
 - lead with the outcome, then the evidence; list what could not be done and why (this is what makes a `return_ref` summary — the **head** of the text — worth reading);
-- end with one line, `STATUS: done`, `STATUS: partial` or `STATUS: blocked`.
+- end with one line, `STATUS: done`, `STATUS: partial — <what is missing>` or `STATUS: blocked — <what it needs>`.
 
 That last line is lifted out of `result` into **`outcome`** — the agent's own verdict, deterministic to check: `"done"` means complete; `"partial"` / `"blocked"` mean the agent says the work is unfinished, the result names what is missing, and a `hint` spells out the continuation (usually `dispatch_session(..., session_id=...)`). Read `outcome` before reading the text. It never flips `success`, `partial` / `blocked` results are **not cached**, and a `dispatch_parallel(..., aggregate=...)` labels such members for the aggregator so a blocked report is not synthesized as a finished one. Absent when the agent did not report one — the protocol is off (`settings.dispatch_protocol: false`), `response_format="json"` was requested (the JSON footer governs the reply shape there), or the agent simply skipped it.
 
@@ -304,6 +305,10 @@ Multi-turn: continue a conversation with an agent. First call starts a session, 
 
 `dispatch_session` is also the **timeout recovery path**: a timed-out `dispatch` returns a `session_id` — pass it here with `task="Continue where you left off"` to salvage the partial work instead of restarting.
 
+**What a resume costs.** Within about an hour of the session's last turn it is several times cheaper than a fresh dispatch: the history is still in the prompt cache. Later the whole history is written to the cache again, typically 2–3× the startup of a fresh dispatch. Resume an old session when the answer builds on what the agent found there; send a self-contained task as a fresh `dispatch`.
+
+A session has one turn at a time. While another turn is running in the same server, or an async job holds the session, the call returns `error` (plus `active_job_id` for a job). A synchronous turn started by a *different* Claude Code session is not visible.
+
 ```
 Turn 1: dispatch_session("infra", "List running containers")
          → session_id: "sess-abc"
@@ -318,7 +323,7 @@ Run multiple tasks concurrently. Much faster than sequential `dispatch` calls.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `dispatches` | string (JSON) | yes | JSON array of `{"agent", "task", "context?", "caller?", "goal?", "response_format?", "return_ref?", "summary_chars?", "timeout_seconds?", "group?"}` (a per-item `group` validates membership up front and auto-injects its `shared_context`) |
+| `dispatches` | string (JSON) | yes | JSON array of `{"agent", "task", "context?", "caller?", "goal?", "response_format?", "return_ref?", "summary_chars?", "timeout_seconds?", "group?", "session_id?"}` (a per-item `group` validates membership up front and auto-injects its `shared_context`; `session_id` continues that session, one item per session). An unknown key rejects the whole call before anything runs. |
 | `aggregate` | string | no | Agent name to synthesize all results into one answer |
 
 **Important:** `dispatches` is a JSON string, not a list.
@@ -488,7 +493,7 @@ Async dispatch returns a `job_id` immediately. It accepts `agent`, `task`, `cont
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `group` | string | `""` | Require group membership and prepend the group's `shared_context` to `context`. An unknown group or non-member is rejected before creating a job. |
-| `session_id` | string | `""` | Continue an existing session for the same agent. A conflict returns `error` and `active_job_id`. The error gives the job's status and age and names the `dispatch_wait` / `dispatch_cancel` calls for that job. `dispatch_session` refuses a session held by such a job with the same `error` and `active_job_id`; it reserves nothing itself, so do not start an async job on a session you are still resuming synchronously. |
+| `session_id` | string | `""` | Continue an existing session for the same agent. A conflict returns `error` and `active_job_id`. The error gives the job's status and age and names the `dispatch_wait` / `dispatch_cancel` calls for that job. The synchronous tools refuse a session held by such a job the same way, and a session with a synchronous turn running in this server is refused here (with `error` only: there is no job to wait for). |
 | `return_ref` | bool | `False` | On success, `dispatch_status` and `dispatch_wait` return `result.ref` and `result.summary` in place of `result.result`. Call `fetch_result(ref)` for the full text. Failed jobs retain their error and result. |
 
 ```
@@ -511,6 +516,8 @@ dispatch_wait(job_id="8f3a...e1", timeout_seconds=120)
 // If the timeout fires, the job keeps running. Call dispatch_wait again with the same job_id.
   -> {"id": "...", "status": "running", "timed_out_waiting": true}
 ```
+
+`dispatch_wait` leaves out `progress`, `caller`, `goal` and `context_preview` once the job has a complete answer; `dispatch_status` always returns them, and so does `dispatch_wait` for a job that failed, is `partial` or `blocked`, or came back with `denied_tools` or `budget_exceeded`. Prefer one wait close to the expected duration over several short ones.
 
 Both polling tools show one-line previews of the first 120 characters as `task_preview` and, when a context was supplied or added by a group, `context_preview`. The job file and `agent-dispatch job <id> --json` retain the complete task and context. Use the completed job's `result.session_id` for a follow-up with `dispatch_async` or `dispatch_session`.
 
@@ -544,6 +551,7 @@ Job state persists to disk at `~/.config/agent-dispatch/jobs/` (override with `A
 | Check progress without blocking | `dispatch_status` |
 | Known-long task, one-off | any dispatch tool with `timeout_seconds=...` |
 | A dispatch timed out | `dispatch_session` with the `session_id` from the error |
+| Your client aborted or cancelled a synchronous dispatch | If it was already running, the agent finishes and its result is saved while the server stays up: find it with `dispatch_jobs`, read it with `fetch_result`. A call still queued for a slot is dropped |
 | Coordinating a set of related projects | define a [group](#groups), then `dispatch(..., group=name)` |
 | See which agents form a working set | `list_groups` / `inspect_group` |
 
@@ -665,7 +673,7 @@ Usage (last 7 day(s))
   duration:   median 87s, p90 2m40s, max 10m00s
   outcomes:   blocked 1, done 27, partial 3
   failures:   timeout 1, usage_limit 1
-  resumable?:  4 fresh dispatches within 1h of a session with the same agent+caller ($1.18) (upper bound, including different topics)
+  resumable?:  4 fresh dispatches within 1h of a session with the same agent+caller, $1.18 in full (includes different topics; a resume saves only the startup, a fraction of it)
 
 Per agent
   analytic           18 runs  $  8.9441  median  2m04s  p90  2m51s
@@ -690,9 +698,11 @@ displays the original text from the first record in each group. JSON includes
 these as `reasons` entries with `reason` and `n`.
 
 The `resumable?` line counts uncached dispatches without `cum` that followed
-a journaled session ID for the same agent and nonempty caller within one hour.
-This is an upper bound because different topics also count, and some resumed
-calls lack `cum` when the journal has no cost baseline. JSON adds
+a journaled session ID for the same agent and nonempty caller within one hour,
+measured from the end of that session to the start of the dispatch, so parallel
+runs do not count. The amount is what those runs cost in full, not a saving:
+resuming avoids only the startup cache write. Different topics also count, and
+some resumed calls lack `cum` when the journal has no cost baseline. JSON adds
 `fresh_after_session` to the totals and matching rows, with `n` for the count
 and `cost` for the recorded spend in dollars.
 

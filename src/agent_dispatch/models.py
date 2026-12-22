@@ -254,6 +254,19 @@ class DispatchResult(BaseModel):
     # Descriptive: never flips `success`. partial/blocked are not cached.
     outcome: str | None = None
 
+    def is_complete(self) -> bool:
+        """True for an answer nothing is known to be missing from.
+
+        The one definition of "successful but degraded", shared by the cache
+        (which must not replay such an answer) and the job polling view.
+        """
+        return (
+            self.success
+            and not self.denied_tools
+            and not self.budget_exceeded
+            and self.outcome not in ("partial", "blocked")
+        )
+
     @field_validator("cost_usd", mode="before")
     @classmethod
     def _finite_cost(cls, value: object) -> float | None:
