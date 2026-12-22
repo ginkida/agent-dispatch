@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-22
+
 The nothing-lost round, from an audit of real use: 30 days of the usage journal
 and about 1,400 real calls to these tools.
 
