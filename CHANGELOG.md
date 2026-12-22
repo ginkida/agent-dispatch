@@ -25,8 +25,8 @@ and about 1,400 real calls to these tools.
 - Tools return plain text only. FastMCP also sent `structuredContent` with the
   same JSON escaped a second time, and Claude Code showed the model that copy.
   A client that reads `structuredContent.result` must read the text content.
-  Requires `mcp>=1.21.2`, the first release with this option that also imports
-  under current pydantic.
+- Requires `mcp>=1.27`: earlier releases do not cancel a running call when the
+  client disconnects, so its result could not be saved.
 - `dispatch_parallel` rejects unknown item keys and non-string `context`,
   `caller`, `goal` and `response_format` before anything runs.
 - `dispatch_wait` leaves out the progress trace and the echo of the request once
@@ -36,6 +36,8 @@ and about 1,400 real calls to these tools.
 - The instructions say what resuming a session costs after an hour.
 
 ### Fixed
+- `return_ref=True` with an unwritable jobs directory lost the paid answer. It is
+  now returned inline, with a `hint`.
 - Two turns of one session could run at once when the first was synchronous,
   typically a retry of an aborted call. The second one is now refused.
 - `stats`: `resumable?` no longer counts dispatches that started before the

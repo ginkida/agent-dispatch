@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -4930,6 +4933,7 @@ class TestSessionIdEverywhere:
             ([{"agent": "db", "task": "t", "session_id": False}], "session_id must be a string"),
             ([{"agent": "db", "task": "t", "session_id": "--x"}], "starts with '-'"),
             ([{"agent": "db", "task": "t", "context": {"k": 1}}], "context must be a string"),
+            ([{"agent": "db", "task": "t \udc80"}], "invalid Unicode"),
             ([{"agent": "db", "task": "t", "session_id": "s1"}], "repeats session_id s1"),
         ],
     )
@@ -5026,6 +5030,17 @@ class TestSyncSessionReservation:
             await blocker
         assert run.calls == [("blocker", None)]
         assert server._get_job_store().list() == []  # nothing ran, nothing to save
+
+    @pytest.mark.asyncio
+    async def test_job_scan_stays_off_the_event_loop(self):
+        threads = []
+        with patch.object(
+            server,
+            "_find_session_holder",
+            side_effect=lambda _sid: threads.append(threading.get_ident()),
+        ):
+            await server._reserve_session("s1")
+        assert threads and threading.get_ident() not in threads
 
     @pytest.mark.asyncio
     async def test_failed_worker_releases_the_session(self, tmp_path: Path):
@@ -5250,6 +5265,106 @@ class TestAbandonedResults:
             asyncio.run(session())
         (job,) = server._get_job_store().list()
         assert job.result.result == "answer to work"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parallel", [False, True])
+    async def test_unwritable_store_returns_the_paid_answer_inline(self, tmp_path, parallel):
+        config = _make_config(tmp_path)
+        store = server._get_job_store()
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(
+                server.runner,
+                "dispatch",
+                return_value=_ok_dispatch_result("infra", "paid", session_id="s1"),
+            ),
+            patch.object(store, "create_completed", side_effect=OSError(28, "No space left")),
+        ):
+            if parallel:
+                item = {"agent": "infra", "task": "t", "return_ref": True}
+                (data,) = json.loads(await server.dispatch_parallel(json.dumps([item])))
+            else:
+                data = json.loads(await server.dispatch("infra", "t", return_ref=True))
+        assert (data["success"], data["result"], data["session_id"]) == (True, "paid", "s1")
+        assert "No space left" in data["hint"]
+        assert "ref" not in data
+
+    @pytest.mark.skipif(
+        tuple(int(n) for n in version("mcp").split(".")[:2]) < (1, 27),
+        reason="older mcp does not cancel a running call when the client disconnects",
+    )
+    @pytest.mark.parametrize("delay", [0.0, 0.5])
+    def test_result_survives_a_client_that_closes_the_connection(self, tmp_path, delay):
+        # A real server process over real pipes. *delay* slows the save itself:
+        # the interpreter must wait for the write before it exits.
+        (tmp_path / "infra").mkdir()
+        config = tmp_path / "agents.yaml"
+        config.write_text(f"agents:\n  infra:\n    directory: {tmp_path / 'infra'}\n")
+        script = tmp_path / "serve.py"
+        script.write_text(
+            "import sys, time\n"
+            "from agent_dispatch import server\n"
+            "from agent_dispatch.models import DispatchResult\n"
+            "def fake(name, *args, **kw):\n"
+            "    print('STARTED', file=sys.stderr, flush=True)\n"
+            f"    time.sleep({0 if delay else 1})\n"
+            "    return DispatchResult(agent=name, success=True, result='PAID', session_id='s')\n"
+            "server.runner.dispatch = fake\n"
+            "save = server._persist_abandoned\n"
+            "def slow(*args):\n"
+            f"    time.sleep({delay})\n"
+            "    save(*args)\n"
+            "server._persist_abandoned = slow\n"
+            "real = server._dispatch_guarded\n"
+            "async def lingering(*args, **kw):\n"
+            "    result = await real(*args, **kw)\n"
+            f"    await __import__('asyncio').sleep({5 if delay else 0})\n"
+            "    return result\n"
+            "server._dispatch_guarded = lingering\n"
+            "server.main()\n"
+        )
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(Path(server.__file__).parents[1]),
+            "AGENT_DISPATCH_CONFIG": str(config),
+            "AGENT_DISPATCH_JOBS_DIR": str(tmp_path / "jobs"),
+            "AGENT_DISPATCH_USAGE_LOG": str(tmp_path / "usage.jsonl"),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+        def send(**message):
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            proc.stdin.flush()
+
+        try:
+            client = {"name": "t", "version": "1"}
+            send(
+                id=1,
+                method="initialize",
+                params={"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": client},
+            )
+            proc.stdout.readline()
+            send(method="notifications/initialized")
+            arguments = {"agent": "infra", "task": "t"}
+            send(id=2, method="tools/call", params={"name": "dispatch", "arguments": arguments})
+            while "STARTED" not in (line := proc.stderr.readline()):
+                assert line, "server exited before the dispatch started"
+            time.sleep(0.3)
+            proc.stdin.close()
+            proc.wait(15)
+        finally:
+            proc.kill()
+            proc.stdout.close()
+            proc.stderr.close()
+        (path,) = (tmp_path / "jobs").glob("*.json")
+        assert json.loads(path.read_text())["result"]["result"] == "PAID"
 
     def test_every_tool_that_awaits_a_dispatch_keeps_results(self):
         import ast

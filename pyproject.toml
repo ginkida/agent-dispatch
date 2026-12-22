@@ -32,13 +32,14 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    # Lower bound: `structured_output=` (1.10) and an import that survives current
-    # pydantic (1.21.2; older releases use a private name pydantic removed).
+    # Lower bound: from 1.27 a client that closes the connection cancels its
+    # running calls, which is what saves their paid results (_keeps_results).
+    # Before, the tool "returned" into a closed stream and the answer was lost.
     # Upper bound is load-bearing: mcp 2.0 removed `mcp.server.fastmcp` (FastMCP
     # was replaced by `mcp.server.mcpserver.MCPServer`), which server.py imports.
     # Without the cap a fresh install resolves 2.x and `agent-dispatch serve`
     # dies with ModuleNotFoundError. Lift it only together with the port.
-    "mcp[cli]>=1.21.2,<2",
+    "mcp[cli]>=1.27.0,<2",
     "pyyaml>=6.0",
     "click>=8.0",
 ]
