@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The nothing-lost round, from an audit of real use: 30 days of the usage journal
+and about 1,400 real calls to these tools.
+
+### Added
+- `dispatch(session_id=...)` and a per-item `session_id` in `dispatch_parallel`
+  continue an agent session, as `dispatch_session` does. Callers were already
+  passing it: it was silently ignored, and the follow-up ran in a fresh session
+  that knew nothing, with `success: true`.
+- A synchronous dispatch that the client aborts or cancels saves its result as a
+  finished job, as do finished dialogue turns and parallel items of an
+  interrupted call. The agent kept running and was billed, but the answer and its
+  `session_id` were dropped. Find it with `dispatch_jobs`, read it with
+  `fetch_result`.
+
+### Changed
+- Tools return plain text only. FastMCP also sent `structuredContent` with the
+  same JSON escaped a second time, and Claude Code showed the model that copy.
+  A client that reads `structuredContent.result` must read the text content.
+  Requires `mcp>=1.21.2`, the first release with this option that also imports
+  under current pydantic.
+- `dispatch_parallel` rejects unknown item keys and non-string `context`,
+  `caller`, `goal` and `response_format` before anything runs.
+- `dispatch_wait` leaves out the progress trace and the echo of the request once
+  the job has a complete answer. `dispatch_status` is unchanged.
+- The dispatch protocol asks for the reason on the `STATUS:` line itself, so the
+  journal's `why` no longer falls back to an unrelated last sentence.
+- The instructions say what resuming a session costs after an hour.
+
+### Fixed
+- Two turns of one session could run at once when the first was synchronous,
+  typically a retry of an aborted call. The second one is now refused.
+- `stats`: `resumable?` no longer counts dispatches that started before the
+  session had finished, and no longer reads as a possible saving.
+
 ## [0.19.0] - 2026-12-11
 
 The sharp-edges round: `dispatch_stream` joins groups, `dispatch_session` no

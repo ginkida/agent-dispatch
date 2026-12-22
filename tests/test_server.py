@@ -4927,6 +4927,9 @@ class TestSessionIdEverywhere:
         [
             ([{"agent": "db", "task": "t", "sesion_id": "x"}], "unknown keys: sesion_id"),
             ([{"agent": "db", "task": "t", "session_id": 5}], "session_id must be a string"),
+            ([{"agent": "db", "task": "t", "session_id": False}], "session_id must be a string"),
+            ([{"agent": "db", "task": "t", "session_id": "--x"}], "starts with '-'"),
+            ([{"agent": "db", "task": "t", "context": {"k": 1}}], "context must be a string"),
             ([{"agent": "db", "task": "t", "session_id": "s1"}], "repeats session_id s1"),
         ],
     )
@@ -4940,6 +4943,20 @@ class TestSessionIdEverywhere:
             data = json.loads(await server.dispatch_parallel(json.dumps(items)))
         assert message in data["error"]
         run.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_repeated_parallel_follow_up_is_never_served_from_cache(self, tmp_path: Path):
+        config = _make_config(tmp_path)
+        item = json.dumps([{"agent": "infra", "task": "more", "session_id": "s1"}])
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(
+                server.runner, "dispatch", return_value=_ok_dispatch_result("infra")
+            ) as run,
+        ):
+            for _ in range(2):
+                await server.dispatch_parallel(item)
+        assert run.call_count == 2
 
     @pytest.mark.asyncio
     async def test_parallel_with_a_session_held_by_a_job_spends_nothing(self, tmp_path: Path):
@@ -5104,15 +5121,170 @@ class TestAbandonedResults:
         assert {j.agent: j.result.result for j in jobs} == {a: f"from {a}" for a in expected}
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("where", ["info", "aggregator"])
+    async def test_parallel_interrupted_before_aggregation_saves_every_item(self, tmp_path, where):
+        config = _make_config(tmp_path)
+
+        def fake(name, *args, **kw):
+            if name == "monitoring":
+                raise RuntimeError("no thread")
+            return _ok_dispatch_result(name)
+
+        async def info(message):
+            if where == "info" and message.startswith("Aggregating"):
+                raise ConnectionError("client is gone")
+
+        ctx = AsyncMock()
+        ctx.info.side_effect = info
+        items = json.dumps(
+            [{"agent": "infra", "task": "t"}, {"agent": "db", "task": "t", "return_ref": True}]
+        )
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(server.runner, "dispatch", side_effect=fake),
+        ):
+            try:
+                await server.dispatch_parallel(items, aggregate="monitoring", ctx=ctx)
+            except RuntimeError:
+                pass
+            jobs = await _saved_jobs(2)
+            await asyncio.sleep(0.05)
+        # The return_ref item was on disk already and is not saved again.
+        assert sorted(j.agent for j in server._get_job_store().list()) == ["db", "infra"]
+        assert len(jobs) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("during", ["turn", "info"])
+    async def test_interrupted_dialogue_saves_every_paid_turn(self, tmp_path, during):
+        config = _make_config(tmp_path)
+        release, third = threading.Event(), threading.Event()
+        turns = []
+
+        def fake(name, task, *args, **kw):
+            turns.append(name)
+            number = len(turns)
+            if number == 3:
+                third.set()
+                assert release.wait(5)
+            return _ok_dispatch_result(name, f"turn {number}", session_id=f"s-{name}")
+
+        reached = asyncio.Event()
+
+        async def info(message):
+            if during == "info" and message.startswith("[round 1] infra"):
+                reached.set()
+                await asyncio.sleep(30)
+
+        ctx = AsyncMock()
+        ctx.info.side_effect = info
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(server.runner, "dispatch", side_effect=fake),
+        ):
+            call = asyncio.ensure_future(server.dispatch_dialogue("infra", "db", "topic", ctx=ctx))
+            if during == "turn":
+                assert await asyncio.to_thread(third.wait, 5)
+            else:
+                await asyncio.wait_for(reached.wait(), 5)
+            await _cancel(call)
+            release.set()
+            expected = 3 if during == "turn" else 2
+            jobs = await _saved_jobs(expected)
+        assert {j.result.result for j in jobs} == {f"turn {n + 1}" for n in range(expected)}
+
+    @pytest.mark.asyncio
+    async def test_stream_saves_when_the_client_is_gone(self, tmp_path):
+        config = _make_config(tmp_path)
+
+        def fake(name, task, cfg, settings, context, on_progress, **kw):
+            on_progress("step")
+            return _ok_dispatch_result(name, "paid")
+
+        ctx = AsyncMock()
+        ctx.info.side_effect = [None, RuntimeError("stream closed")]
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(server.runner, "dispatch_stream", side_effect=fake),
+            pytest.raises(RuntimeError, match="stream closed"),
+        ):
+            await server.dispatch_stream("infra", "t", ctx=ctx)
+        (job,) = await _saved_jobs(1)
+        assert job.result.result == "paid"
+
+    @pytest.mark.asyncio
+    async def test_saving_stays_off_the_event_loop_and_never_raises(self, tmp_path):
+        threads = []
+
+        class BrokenStore:
+            def create_completed(self, *args, **kw):
+                threads.append(threading.get_ident())
+                raise ValueError("cannot save")
+
+        held = server._HeldResults()
+        request = ("infra", "t", None, None, None)
+        held.hand_over(_ok_dispatch_result("infra"), request)
+        with patch.object(server, "_get_job_store", return_value=BrokenStore()):
+            held.abandon()
+            await asyncio.to_thread(held.hand_over, _ok_dispatch_result("infra"), request)
+            while len(threads) < 2:
+                await asyncio.sleep(0.01)
+        assert threading.get_ident() not in threads
+
+    def test_result_survives_loop_shutdown(self, tmp_path):
+        # asyncio.run cancels the future around the worker but joins its thread:
+        # the paid result must still be written on the way out.
+        config = _make_config(tmp_path)
+        run = _BlockingRunner()
+
+        async def session():
+            call = asyncio.ensure_future(server.dispatch("infra", "work"))
+            await run.wait_started()
+            await _cancel(call)
+            threading.Timer(0.2, run.release.set).start()
+
+        with (
+            patch.object(server, "_get_config", return_value=config),
+            patch.object(server.runner, "dispatch", side_effect=run),
+        ):
+            asyncio.run(session())
+        (job,) = server._get_job_store().list()
+        assert job.result.result == "answer to work"
+
+    def test_every_tool_that_awaits_a_dispatch_keeps_results(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(server))
+        awaiting = {}
+        for node in tree.body:
+            if isinstance(node, ast.AsyncFunctionDef) and node.decorator_list:
+                names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+                if names & {"_dispatch_guarded", "_start_guarded"}:
+                    awaiting[node.name] = "_keeps_results" in names
+        assert len(awaiting) == 5
+        assert all(awaiting.values()), awaiting
+
+
 class TestWaitPayload:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("outcome", ["done", None, "partial", "blocked"])
-    async def test_wait_drops_the_trace_only_beside_a_complete_answer(self, outcome):
+    @pytest.mark.parametrize(
+        ("update", "complete"),
+        [
+            ({"outcome": "done"}, True),
+            ({}, True),
+            ({"outcome": "partial"}, False),
+            ({"outcome": "blocked"}, False),
+            ({"denied_tools": ["Bash"]}, False),
+            ({"budget_exceeded": True}, False),
+        ],
+    )
+    async def test_wait_drops_the_trace_only_beside_a_complete_answer(self, update, complete):
         store = server._get_job_store()
         job = store.create("infra", "the task", context="c", caller="me", goal="g")
         store.mark_running(job.id)
         store.update_progress(job.id, ["Using tool: Bash"])
-        result = _ok_dispatch_result("infra", "answer").model_copy(update={"outcome": outcome})
+        result = _ok_dispatch_result("infra", "answer").model_copy(update=update)
         store.finish(job.id, result)
 
         waited = json.loads(await server.dispatch_wait(job.id))
@@ -5121,9 +5293,7 @@ class TestWaitPayload:
         assert waited["result"] == status["result"]
         assert waited["task_preview"] == "the task"
         dropped = set(status) - set(waited)
-        assert dropped == (
-            set() if outcome in ("partial", "blocked") else set(server._ANSWERED_JOB_NOISE)
-        )
+        assert dropped == (set(server._ANSWERED_JOB_NOISE) if complete else set())
 
 
 class TestPlainTextResults:

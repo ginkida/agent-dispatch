@@ -74,7 +74,13 @@ class DispatchCache:
         config_key: str | None = None,
     ) -> DispatchResult | None:
         key = self._make_key(
-            agent, task, context, caller, goal, response_format, config_key=config_key,
+            agent,
+            task,
+            context,
+            caller,
+            goal,
+            response_format,
+            config_key=config_key,
         )
         with self._lock:
             entry = self._store.get(key)
@@ -104,23 +110,25 @@ class DispatchCache:
         *,
         config_key: str | None = None,
     ) -> None:
-        if not result.success:
-            return  # don't cache failures
-        if result.denied_tools or result.budget_exceeded:
-            # Successful but degraded: the agent answered with tools blocked, or
+        if not result.is_complete():
+            # A failure, or successful but degraded: the agent answered with tools blocked, or
             # the run cost more than its cap. The documented recovery is "grant
             # access / raise the budget, then re-dispatch" — caching this would
             # serve the same crippled answer back for the whole TTL and make that
             # recovery a no-op when the underlying cause changes outside config.
-            return
-        if result.outcome in ("partial", "blocked"):
-            # The agent itself says the work is unfinished. Whatever it was
+            # Or partial/blocked: the agent itself says the work is unfinished. Whatever it was
             # missing (a service that was down, a file that did not exist yet)
             # is not in the key either, so a retry after fixing it would be
             # served the same unfinished answer for the whole TTL.
             return
         key = self._make_key(
-            agent, task, context, caller, goal, response_format, config_key=config_key,
+            agent,
+            task,
+            context,
+            caller,
+            goal,
+            response_format,
+            config_key=config_key,
         )
         with self._lock:
             # Bound memory: when at capacity and inserting a new key, evict the

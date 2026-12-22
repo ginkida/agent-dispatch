@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -91,9 +92,10 @@ mcp = FastMCP(
         "edit needed). If a dispatch times out anyway, the error includes a "
         "session_id — resume the partial work via dispatch_session(agent, "
         "'Continue where you left off', session_id=...) instead of restarting.\n"
-        "ABORTED CALLS: if your client aborts or cancels a synchronous dispatch, the "
-        "agent keeps running and its result is saved. Look for it in dispatch_jobs() and "
-        "read it with fetch_result(job_id) before sending the task again.\n\n"
+        "ABORTED CALLS: if your client aborts or cancels a synchronous dispatch that is "
+        "already running, the agent finishes and, while this server stays up, its result is "
+        "saved: it then appears in dispatch_jobs(), read it with fetch_result(job_id) before "
+        "sending the task again. A call still queued for a free slot is dropped.\n\n"
         "PERMISSIONS: a result may include denied_tools + hint — the agent "
         "finished but some tool calls were blocked, so the answer may be "
         "incomplete. Grant access via update_agent(allowed_tools=...) or "
@@ -343,12 +345,25 @@ def _get_dispatch_limiter(config: DispatchConfig) -> DispatchLimiter:
     return _dispatch_limiter
 
 
+# What a saved result is filed under: agent, task, context, caller, goal.
+_Request = tuple[str, str, str | None, str | None, str | None]
+
+
 async def _start_guarded(
     config: DispatchConfig,
-    work: Callable[[], DispatchResult],
+    dispatch: Callable[[], DispatchResult],
+    request: _Request,
 ) -> asyncio.Future[DispatchResult]:
     """Submit work with a reservation owned by the worker's completion future."""
     limiter = _get_dispatch_limiter(config)
+    held = _held_results.get()
+
+    def work() -> DispatchResult:
+        result = dispatch()
+        if held is not None:
+            held.hand_over(result, request)
+        return result
+
     await limiter.acquire_async()
     try:
         future = asyncio.ensure_future(asyncio.to_thread(work))
@@ -439,30 +454,80 @@ def _persist_abandoned(
         logger.warning("Could not save an abandoned result from %s", agent, exc_info=True)
 
 
-def _persist_when_done(
-    future: asyncio.Future[DispatchResult],
-    agent: str,
-    task: str,
-    context: str | None,
-    caller: str | None,
-    goal: str | None,
-) -> None:
-    """Save the worker's result once it ends: its caller was cancelled.
+class _HeldResults:
+    """Paid results of one tool call that its caller has not received yet.
+
+    The worker thread hands its result over itself, under a lock: either the
+    call is still alive and holds it, or the call is gone and the worker saves
+    it. So every result is saved at most once, wherever the call was
+    interrupted — including between two dispatches, and during interpreter
+    shutdown, where asyncio cancels the futures but still joins the threads.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._abandoned = False
+        self._held: list[tuple[DispatchResult, _Request]] = []
+
+    def hand_over(self, result: DispatchResult, request: _Request) -> None:
+        with self._lock:
+            if not self._abandoned:
+                self._held.append((result, request))
+                return
+        _persist_abandoned(result, *request)
+
+    def forget(self, result: DispatchResult) -> None:
+        """Drop a result that is already on disk (return_ref)."""
+        with self._lock:
+            self._held = [entry for entry in self._held if entry[0] is not result]
+
+    def abandon(self) -> None:
+        with self._lock:
+            self._abandoned = True
+            held, self._held = self._held, []
+        if not held:
+            return
+
+        def save() -> None:
+            for result, request in held:
+                _persist_abandoned(result, *request)
+
+        # The write takes the cross-process job lock: never on the event loop.
+        # Not the loop's executor (it refuses work during shutdown) and not a
+        # daemon thread: the interpreter must wait for the write.
+        try:
+            threading.Thread(target=save, name="dispatch-save").start()
+        except RuntimeError:
+            logger.warning("Could not save %d abandoned results", len(held), exc_info=True)
+
+
+_held_results: ContextVar[_HeldResults | None] = ContextVar("held_results", default=None)
+
+
+def _keeps_results(
+    fn: Callable[..., Awaitable[str]],
+) -> Callable[..., Awaitable[str]]:
+    """Save this tool's paid results if the call ends without returning them.
 
     Claude Code aborts a tool call after 30 silent minutes (a sleeping laptop
     is enough) and an interrupted turn cancels it too, but the worker runs on
     and is billed. Its result used to be dropped together with the session_id.
+    Every tool that awaits a dispatch carries this under its error guard.
     """
 
-    def completed(done: asyncio.Future[DispatchResult]) -> None:
-        if done.cancelled() or done.exception() is not None:
-            return
-        # The write takes the cross-process job lock: never on the event loop.
-        done.get_loop().run_in_executor(
-            None, _persist_abandoned, done.result(), agent, task, context, caller, goal
-        )
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> str:
+        held = _HeldResults()
+        token = _held_results.set(held)
+        try:
+            return await fn(*args, **kwargs)
+        except BaseException:
+            held.abandon()
+            raise
+        finally:
+            _held_results.reset(token)
 
-    future.add_done_callback(completed)
+    return wrapper
 
 
 async def _dispatch_guarded(
@@ -493,7 +558,7 @@ async def _dispatch_guarded(
 
     A resumed session is reserved for exactly as long: raises SessionBusyError
     when another turn of it is in flight. A result that arrives after the caller
-    was cancelled is saved as a finished job (see `_persist_when_done`).
+    was cancelled is saved as a finished job (see `_keeps_results`).
     """
     if session_id:
         await _reserve_session(session_id)
@@ -510,6 +575,7 @@ async def _dispatch_guarded(
                 **({"session_id": session_id} if session_id else {}),
                 **kwargs,
             ),
+            (agent, task, context, kwargs.get("caller"), kwargs.get("goal")),
         )
     except BaseException:
         # Cancelled in the queue, or no thread: no worker will ever release it.
@@ -518,11 +584,7 @@ async def _dispatch_guarded(
         raise
     if session_id:
         future.add_done_callback(lambda _done: _sync_sessions.discard(session_id))
-    try:
-        return await asyncio.shield(future)
-    except asyncio.CancelledError:
-        _persist_when_done(future, agent, task, context, kwargs.get("caller"), kwargs.get("goal"))
-        raise
+    return await asyncio.shield(future)
 
 
 def _apply_timeout(agent_config: AgentConfig, timeout_seconds: int) -> AgentConfig:
@@ -1051,6 +1113,7 @@ async def inspect_group(name: str, ctx: Context | None = None) -> str:
 
 @_tool()
 @_config_guard
+@_keeps_results
 async def dispatch(
     agent: str,
     task: str,
@@ -1199,6 +1262,7 @@ async def dispatch(
 
 @_tool()
 @_config_guard
+@_keeps_results
 async def dispatch_session(
     agent: str,
     task: str,
@@ -1275,6 +1339,7 @@ async def dispatch_session(
 
 @_tool()
 @_config_guard
+@_keeps_results
 async def dispatch_parallel(
     dispatches: str,
     aggregate: str = "",
@@ -1370,9 +1435,16 @@ async def dispatch_parallel(
                             f"got {item[field]!r}",
                         }
                     )
+        # A saved or return_ref result is filed under these, and a record rejects
+        # a non-string only after the dispatch was paid for.
+        for field in ("context", "caller", "goal", "response_format", "session_id"):
+            if item.get(field) is not None and not isinstance(item[field], str):
+                return _dumps({"error": f"dispatches[{i}].{field} must be a string"})
         if item_session := item.get("session_id"):  # "" and null = a new session
-            if not isinstance(item_session, str):
-                return _dumps({"error": f"dispatches[{i}].session_id must be a string"})
+            try:
+                runner._reject_flaglike("session_id", item_session)
+            except runner.ArgInjectionError as e:
+                return _dumps({"error": f"dispatches[{i}]: {e}"})
             if item_session in sessions:
                 return _dumps(
                     {
@@ -1392,9 +1464,6 @@ async def dispatch_parallel(
             _find_session_holder, session
         ):
             return _dumps(_session_busy_payload(busy))
-
-    # Live results held only in this coroutine until every item is done.
-    unsaved: list[tuple[DispatchResult, str, str, str | None, str | None, str | None]] = []
 
     if ctx:
         names = ", ".join(item["agent"] for item in items)
@@ -1489,23 +1558,13 @@ async def dispatch_parallel(
                 caller=item_caller,
                 goal=item_goal,
             )
+            if held := _held_results.get():
+                held.forget(result)
             return _ref_payload(job.id, result, item_summary_chars)
 
-        unsaved.append((result, name, task, effective_context, item_caller, item_goal))
         return json.loads(result.model_dump_json(exclude_none=True))
 
-    def _save_unsaved() -> None:
-        # Cancelled with some items already finished: _dispatch_guarded saves the
-        # ones still running, these would be lost with this coroutine.
-        loop = asyncio.get_running_loop()
-        for entry in unsaved:
-            loop.run_in_executor(None, _persist_abandoned, *entry)
-
-    try:
-        results = await asyncio.gather(*[_run_one(item) for item in items], return_exceptions=True)
-    except asyncio.CancelledError:
-        _save_unsaved()
-        raise
+    results = await asyncio.gather(*[_run_one(item) for item in items], return_exceptions=True)
 
     output = []
     for item, res in zip(items, results, strict=True):
@@ -1552,20 +1611,16 @@ async def dispatch_parallel(
         "findings, note any conflicts between agents, and provide actionable conclusions."
     )
     agg_config = config.agents[aggregate]
-    try:
-        agg_result = await _dispatch_guarded(
-            config,
-            aggregate,
-            agg_task,
-            agg_config,
-            config.settings,
-            summary,
-            caller="dispatch_parallel",
-            goal="aggregate parallel dispatch results",
-        )
-    except asyncio.CancelledError:
-        _save_unsaved()
-        raise
+    agg_result = await _dispatch_guarded(
+        config,
+        aggregate,
+        agg_task,
+        agg_config,
+        config.settings,
+        summary,
+        caller="dispatch_parallel",
+        goal="aggregate parallel dispatch results",
+    )
 
     return _dumps(
         {
@@ -1578,6 +1633,7 @@ async def dispatch_parallel(
 
 @_tool()
 @_config_guard
+@_keeps_results
 async def dispatch_stream(
     agent: str,
     task: str,
@@ -1619,7 +1675,6 @@ async def dispatch_stream(
         await ctx.info(f"Dispatching (stream) to {agent}: {task[:80]}...")
 
     progress = ProgressBuffer()
-    future: asyncio.Future[DispatchResult] | None = None
 
     def on_progress(msg: str) -> None:
         if ctx:
@@ -1649,6 +1704,7 @@ async def dispatch_stream(
                 goal=goal or None,
                 response_format=response_format or None,
             ),
+            (agent, task, effective_context, caller or None, goal or None),
         )
 
         while not future.done():
@@ -1657,11 +1713,6 @@ async def dispatch_stream(
 
         result = await asyncio.shield(future)
         await forward_progress()
-    except BaseException:
-        # Cancelled, or the client is gone and forwarding progress failed.
-        if future is not None:
-            _persist_when_done(future, agent, task, effective_context, caller or None, goal or None)
-        raise
     finally:
         # The worker can outlive a cancelled call. Its callbacks must stop
         # retaining progress, while its process reservation remains intact.
@@ -1690,6 +1741,7 @@ _DIALOGUE_REPLY = (
 
 @_tool()
 @_config_guard
+@_keeps_results
 async def dispatch_dialogue(
     requester: str,
     responder: str,
@@ -2445,9 +2497,10 @@ def _job_poll_payload(job: Job, *, trace: bool = True) -> dict:
 
     ``trace=False`` drops the progress tail and the echo of the request once the
     job has a complete answer: next to it they are only context the caller pays
-    for. A failed or unfinished (partial/blocked) job keeps them — there the
-    trace shows where the agent stopped. ``task_preview`` always stays: a client
-    may deliver a long wait later, and it then says which request this answers.
+    for. A failed, unfinished or degraded job (see `DispatchResult.is_complete`)
+    keeps them — there the trace shows where the agent stopped. ``task_preview``
+    always stays: a client may deliver a long wait later, and it then says which
+    request this answers.
     """
     payload = job.model_dump(
         mode="json",
@@ -2463,12 +2516,7 @@ def _job_poll_payload(job: Job, *, trace: bool = True) -> dict:
             if job.return_ref and job.status == "done" and job.result.success
             else job.result.model_dump(mode="json", exclude_none=True)
         )
-        if (
-            not trace
-            and job.status == "done"
-            and job.result.success
-            and job.result.outcome not in ("partial", "blocked")
-        ):
+        if not trace and job.status == "done" and job.result.is_complete():
             for key in _ANSWERED_JOB_NOISE:
                 payload.pop(key, None)
     return payload
