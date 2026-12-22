@@ -30,7 +30,14 @@ from .config import (
     load_config,
     save_config,
 )
-from .jobs import ActiveSessionJobError, Job, JobStore, default_jobs_dir, is_valid_job_id
+from .jobs import (
+    ActiveSessionJobError,
+    Job,
+    JobStore,
+    SessionBusyError,
+    default_jobs_dir,
+    is_valid_job_id,
+)
 from .models import (
     AgentConfig,
     DispatchConfig,
@@ -58,7 +65,10 @@ mcp = FastMCP(
         "4. dispatch_session(agent, task, session_id?, group?) — multi-turn conversation. "
         "For a follow-up to an agent you dispatched within the last hour, pass the "
         "session_id from its result here instead of a fresh dispatch: the agent keeps "
-        "its findings and its startup context is already cached (several times cheaper)\n"
+        "its findings and its startup context is already cached (several times cheaper). "
+        "After an hour a resume costs more than a fresh start: use it only when the "
+        "answer builds on the agent's earlier findings. dispatch and dispatch_parallel "
+        "items accept session_id too\n"
         "5. dispatch_parallel(dispatches, aggregate?) — concurrent tasks\n"
         "6. dispatch_stream(agent, task) — live progress updates\n"
         "7. dispatch_dialogue(requester, responder, topic) — two agents collaborate\n"
@@ -80,7 +90,10 @@ mcp = FastMCP(
         "TIMEOUTS: pass timeout_seconds= per call for known-long tasks (no config "
         "edit needed). If a dispatch times out anyway, the error includes a "
         "session_id — resume the partial work via dispatch_session(agent, "
-        "'Continue where you left off', session_id=...) instead of restarting.\n\n"
+        "'Continue where you left off', session_id=...) instead of restarting.\n"
+        "ABORTED CALLS: if your client aborts or cancels a synchronous dispatch, the "
+        "agent keeps running and its result is saved. Look for it in dispatch_jobs() and "
+        "read it with fetch_result(job_id) before sending the task again.\n\n"
         "PERMISSIONS: a result may include denied_tools + hint — the agent "
         "finished but some tool calls were blocked, so the answer may be "
         "incomplete. Grant access via update_agent(allowed_tools=...) or "
@@ -109,6 +122,12 @@ mcp = FastMCP(
     ),
 )
 
+# Every tool is registered through this alias. A tool returning `str` otherwise
+# gets a generated output schema, and FastMCP sends the text twice: as content
+# and as structuredContent {"result": "<the same JSON, escaped again>"}. Claude
+# Code shows the model the second copy, so agent answers arrived double-escaped.
+_tool = functools.partial(mcp.tool, structured_output=False)
+
 _cache: DispatchCache | None = None
 _dispatch_limiter: DispatchLimiter | None = None
 _job_store: JobStore | None = None
@@ -126,8 +145,28 @@ _running_procs: dict[str, Any] = {}
 # guarded by _running_procs_lock.
 _owned_jobs: dict[str, bool] = {}
 _running_procs_lock = threading.Lock()
+# Sessions with a synchronous turn in flight in THIS process. Touched only on
+# the event-loop thread, so it needs no lock. An async job is visible to
+# everyone through its file; a synchronous turn left no trace, and a caller
+# retrying an aborted call started a second --resume beside the first.
+_sync_sessions: set[str] = set()
 
 _RESOLVED_MARKER = "[RESOLVED]"
+_PARALLEL_ITEM_KEYS = frozenset(
+    {
+        "agent",
+        "task",
+        "context",
+        "caller",
+        "goal",
+        "response_format",
+        "return_ref",
+        "summary_chars",
+        "timeout_seconds",
+        "group",
+        "session_id",
+    }
+)
 _JOB_GC_MAX_AGE_SECONDS = 7 * 24 * 3600  # 7 days
 _DEFAULT_SUMMARY_CHARS = 500
 _MAX_SUMMARY_CHARS = 100_000  # upper bound for return_ref summaries
@@ -150,6 +189,13 @@ def _get_config() -> DispatchConfig:
         return load_config()
     except CONFIG_LOAD_ERRORS as e:
         raise ConfigLoadError(f"Config at {config_path()} could not be loaded: {e}") from e
+
+
+def _session_busy_payload(error: SessionBusyError) -> dict[str, str]:
+    payload = {"error": str(error)}
+    if error.job_id:
+        payload["active_job_id"] = error.job_id
+    return payload
 
 
 def _io_guard(
@@ -207,6 +253,8 @@ def _config_guard(
                 },
                 indent=2,
             )
+        except SessionBusyError as e:
+            return _dumps(_session_busy_payload(e))
         except CONFIG_SAVE_ERRORS as e:
             # Only the *write* path can get here: `_get_config` already wraps a
             # read-side YAMLError into ConfigLoadError above. See
@@ -319,9 +367,112 @@ async def _start_guarded(
     return future
 
 
+def _find_session_holder(session_id: str) -> SessionBusyError | None:
+    """The async job holding *session_id*, as an error. Blocking: takes the job lock."""
+    try:
+        active = _get_job_store().active_for_session(session_id)
+    except OSError:
+        # An unusable jobs dir means no async job can hold the session, so it
+        # must not block a synchronous turn.
+        return None
+    return ActiveSessionJobError(*active) if active else None
+
+
+def _sync_session_error(session_id: str) -> SessionBusyError | None:
+    """The error for a session held by a synchronous turn of this server, if any."""
+    if session_id not in _sync_sessions:
+        return None
+    # A synchronous worker has no job_id and cannot be cancelled, so name only
+    # what the caller can really do.
+    return SessionBusyError(
+        f"Session {session_id} already has a turn running in this server. Wait for it to "
+        "finish before sending another. If that call was aborted or cancelled on your side, "
+        "it is still running: its result will be saved and listed by dispatch_jobs()."
+    )
+
+
+async def _reserve_session(session_id: str) -> None:
+    """Hold *session_id* for a synchronous turn, or raise SessionBusyError.
+
+    The reservation is added BEFORE the job files are scanned: dispatch_async
+    checks the set and writes its record without an await in between, so
+    whichever comes second sees the first. In-memory, hence per server: a turn
+    in another Claude Code session is not seen (only async jobs are on disk).
+    """
+    if busy := _sync_session_error(session_id):
+        raise busy
+    _sync_sessions.add(session_id)
+    try:
+        # Off the event loop: the scan takes the cross-process job lock, which a
+        # worker may hold through a slow write.
+        holder = await asyncio.to_thread(_find_session_holder, session_id)
+        if holder:
+            raise holder
+    except BaseException:
+        _sync_sessions.discard(session_id)
+        raise
+
+
+def _persist_abandoned(
+    result: DispatchResult,
+    agent: str,
+    task: str,
+    context: str | None,
+    caller: str | None,
+    goal: str | None,
+) -> None:
+    """Store a paid result nobody is waiting for. Runs off the event loop; never raises."""
+    if not result.success and not result.session_id:
+        return  # nothing to read and nothing to resume
+    try:
+        job = _get_job_store().create_completed(
+            agent,
+            task,
+            result,
+            context=context,
+            caller=caller,
+            goal=goal,
+            note="The caller went away before this result arrived; saved for fetch_result.",
+        )
+        logger.info("Saved the result of an abandoned dispatch to %s as %s", agent, job.id)
+    except Exception:  # noqa: BLE001 - there is no caller left to report to
+        logger.warning("Could not save an abandoned result from %s", agent, exc_info=True)
+
+
+def _persist_when_done(
+    future: asyncio.Future[DispatchResult],
+    agent: str,
+    task: str,
+    context: str | None,
+    caller: str | None,
+    goal: str | None,
+) -> None:
+    """Save the worker's result once it ends: its caller was cancelled.
+
+    Claude Code aborts a tool call after 30 silent minutes (a sleeping laptop
+    is enough) and an interrupted turn cancels it too, but the worker runs on
+    and is billed. Its result used to be dropped together with the session_id.
+    """
+
+    def completed(done: asyncio.Future[DispatchResult]) -> None:
+        if done.cancelled() or done.exception() is not None:
+            return
+        # The write takes the cross-process job lock: never on the event loop.
+        done.get_loop().run_in_executor(
+            None, _persist_abandoned, done.result(), agent, task, context, caller, goal
+        )
+
+    future.add_done_callback(completed)
+
+
 async def _dispatch_guarded(
     config: DispatchConfig,
-    *args: Any,
+    agent: str,
+    task: str,
+    agent_config: AgentConfig,
+    settings: Settings,
+    context: str | None = None,
+    session_id: str | None = None,
     **kwargs: Any,
 ) -> DispatchResult:
     """Run ``runner.dispatch`` in a worker thread, holding the slot until it *ends*.
@@ -339,9 +490,39 @@ async def _dispatch_guarded(
     Shielding the future and releasing from its done-callback keeps the slot
     tied to the subprocess's real lifetime. Cancellation still propagates to the
     caller immediately; only the accounting is honest.
+
+    A resumed session is reserved for exactly as long: raises SessionBusyError
+    when another turn of it is in flight. A result that arrives after the caller
+    was cancelled is saved as a finished job (see `_persist_when_done`).
     """
-    future = await _start_guarded(config, functools.partial(runner.dispatch, *args, **kwargs))
-    return await asyncio.shield(future)
+    if session_id:
+        await _reserve_session(session_id)
+    try:
+        future = await _start_guarded(
+            config,
+            functools.partial(
+                runner.dispatch,
+                agent,
+                task,
+                agent_config,
+                settings,
+                context,
+                **({"session_id": session_id} if session_id else {}),
+                **kwargs,
+            ),
+        )
+    except BaseException:
+        # Cancelled in the queue, or no thread: no worker will ever release it.
+        if session_id:
+            _sync_sessions.discard(session_id)
+        raise
+    if session_id:
+        future.add_done_callback(lambda _done: _sync_sessions.discard(session_id))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        _persist_when_done(future, agent, task, context, kwargs.get("caller"), kwargs.get("goal"))
+        raise
 
 
 def _apply_timeout(agent_config: AgentConfig, timeout_seconds: int) -> AgentConfig:
@@ -562,7 +743,7 @@ def _get_job_store() -> JobStore:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def list_agents(ctx: Context | None = None) -> str:
     """List all configured agents with descriptions and health status.
@@ -666,7 +847,7 @@ def _read_preview(path, max_lines: int, max_chars: int) -> tuple[str, bool]:
     return preview, truncated
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def inspect_agent(
     name: str,
@@ -765,7 +946,7 @@ async def inspect_agent(
     return _dumps(info, indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def list_groups(ctx: Context | None = None) -> str:
     """List configured agent groups — cross-project working sets.
@@ -817,7 +998,7 @@ async def list_groups(ctx: Context | None = None) -> str:
     return _dumps(groups, indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def inspect_group(name: str, ctx: Context | None = None) -> str:
     """Inspect one group: its orchestration brief, shared facts, and members.
@@ -868,7 +1049,7 @@ async def inspect_group(name: str, ctx: Context | None = None) -> str:
     return _dumps(info, indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def dispatch(
     agent: str,
@@ -882,6 +1063,7 @@ async def dispatch(
     timeout_seconds: int = 0,
     group: str = "",
     ctx: Context | None = None,
+    session_id: str = "",
 ) -> str:
     """Delegate a task to an agent in another project directory.
 
@@ -914,6 +1096,9 @@ async def dispatch(
             be a member of the group, and the group's shared_context (member-
             facing facts) is auto-prepended to ``context``. Leave empty for a
             plain dispatch.
+        session_id: Continue an earlier session of this agent instead of
+            starting a new one, exactly as dispatch_session does (never
+            cached; refused while another turn of the session is running).
     """
     config = _get_config()
     if err := _validate_agent(config, agent):
@@ -929,7 +1114,8 @@ async def dispatch(
 
     # Check cache. caller/goal/response_format are part of the key because
     # they change the prompt sent to Claude and therefore the response.
-    cache = _get_cache(config)
+    # A resumed turn builds on the session's history, which is not in the key.
+    cache = None if session_id else _get_cache(config)
     cache_config_key = _cache_config_key(config, agent) if cache else None
     if cache:
         cached = cache.get(
@@ -977,6 +1163,7 @@ async def dispatch(
         agent_config,
         config.settings,
         effective_context,
+        session_id or None,
         caller=caller or None,
         goal=goal or None,
         response_format=rf,
@@ -1010,7 +1197,7 @@ async def dispatch(
     return result.model_dump_json(indent=2, exclude_none=True)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def dispatch_session(
     agent: str,
@@ -1036,6 +1223,13 @@ async def dispatch_session(
 
     Session dispatches are never cached because each turn builds on the prior.
 
+    Cost: within about an hour of the session's last turn a resume is several
+    times cheaper than a fresh dispatch. Later its whole history has to be
+    written to the prompt cache again, typically 2-3x the startup of a fresh
+    dispatch (more for long browser sessions). Resume an old session when the
+    answer builds on what the agent found there; send a self-contained task as
+    a fresh dispatch.
+
     Args:
         agent: Name of the agent.
         task: The task or follow-up message.
@@ -1048,26 +1242,15 @@ async def dispatch_session(
         group: Group name. The agent must be a member. Its shared_context
             is prepended to the caller's context.
 
-    A session_id still held by a pending or running dispatch_async job is
-    refused with ``error`` and ``active_job_id``: two concurrent ``--resume``
-    runs of one session corrupt each other's transcript.
+    A session_id with another turn in flight is refused with ``error`` (and
+    ``active_job_id`` when a dispatch_async job holds it): two concurrent
+    ``--resume`` runs of one session corrupt each other's transcript.
     """
     config = _get_config()
     if err := _validate_agent(config, agent):
         return err
     if err := _validate_group_member(config, group, agent):
         return err
-    if session_id:
-        # Off the event loop: the scan takes the cross-process job lock, which a
-        # worker may hold through a slow write. An unusable jobs dir means no
-        # async job can hold the session, so it must not block a sync turn.
-        try:
-            active = await asyncio.to_thread(_get_job_store().active_for_session, session_id)
-        except OSError:
-            active = None
-        if active:
-            busy = ActiveSessionJobError(*active)
-            return _dumps({"error": str(busy), "active_job_id": busy.job_id})
 
     effective_context = _merge_group_context(config, group, context)
     agent_config = _apply_timeout(config.agents[agent], timeout_seconds)
@@ -1090,7 +1273,7 @@ async def dispatch_session(
     return result.model_dump_json(indent=2, exclude_none=True)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def dispatch_parallel(
     dispatches: str,
@@ -1106,7 +1289,9 @@ async def dispatch_parallel(
         dispatches: JSON array of requests, each with "agent", "task", and
             optional "context", "caller", "goal", "response_format",
             "return_ref", "summary_chars", "timeout_seconds", "group" (the
-            agent must be a member; its shared_context is auto-injected).
+            agent must be a member; its shared_context is auto-injected),
+            "session_id" (continue that agent session; at most one item per
+            session). Any other key rejects the call.
             Example:
             [
               {"agent": "infra", "task": "check pod logs for errors"},
@@ -1137,9 +1322,10 @@ async def dispatch_parallel(
             }
         )
 
-    cache = _get_cache(config)
+    shared_cache = _get_cache(config)
 
     # Validate structure and agents up front (including aggregator)
+    sessions: set[str] = set()
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             return _dumps(
@@ -1147,6 +1333,15 @@ async def dispatch_parallel(
             )
         if "agent" not in item or "task" not in item:
             return _dumps({"error": f"dispatches[{i}] must have 'agent' and 'task' keys"})
+        # An ignored key is a silently different dispatch: `session_id` used to be
+        # dropped here, and the "follow-up" ran in a fresh session, success: true.
+        if unknown := sorted(set(item) - _PARALLEL_ITEM_KEYS):
+            return _dumps(
+                {
+                    "error": f"dispatches[{i}] has unknown keys: {', '.join(unknown)}. "
+                    f"Allowed: {', '.join(sorted(_PARALLEL_ITEM_KEYS))}",
+                }
+            )
         # Type-check before _validate_agent: an unhashable value (list/dict)
         # would raise TypeError out of the `in` test, breaking the "tools always
         # return a JSON string" contract.
@@ -1175,9 +1370,31 @@ async def dispatch_parallel(
                             f"got {item[field]!r}",
                         }
                     )
+        if item_session := item.get("session_id"):  # "" and null = a new session
+            if not isinstance(item_session, str):
+                return _dumps({"error": f"dispatches[{i}].session_id must be a string"})
+            if item_session in sessions:
+                return _dumps(
+                    {
+                        "error": f"dispatches[{i}] repeats session_id {item_session}: two "
+                        "concurrent turns of one session corrupt each other. Merge the "
+                        "tasks into one item or send them one after another.",
+                    }
+                )
+            sessions.add(item_session)
     if aggregate:
         if err := _validate_agent(config, aggregate):
             return err
+    # Read-only and last, so a busy session rejects the whole call before any
+    # spend. The binding check is the reservation in _dispatch_guarded.
+    for session in sessions:
+        if busy := _sync_session_error(session) or await asyncio.to_thread(
+            _find_session_holder, session
+        ):
+            return _dumps(_session_busy_payload(busy))
+
+    # Live results held only in this coroutine until every item is done.
+    unsaved: list[tuple[DispatchResult, str, str, str | None, str | None, str | None]] = []
 
     if ctx:
         names = ", ".join(item["agent"] for item in items)
@@ -1202,6 +1419,8 @@ async def dispatch_parallel(
             raw_summary = _DEFAULT_SUMMARY_CHARS
         item_summary_chars = max(0, min(int(raw_summary), _MAX_SUMMARY_CHARS))
         item_timeout = int(item.get("timeout_seconds") or 0)
+        item_session = item.get("session_id") or None
+        cache = None if item_session else shared_cache  # see dispatch()
         cache_config_key = _cache_config_key(config, name) if cache else None
 
         # Check cache (caller/goal/response_format are part of the key — see dispatch())
@@ -1242,6 +1461,7 @@ async def dispatch_parallel(
             agent_config,
             config.settings,
             effective_context,
+            item_session,
             caller=item_caller,
             goal=item_goal,
             response_format=item_rf,
@@ -1271,9 +1491,21 @@ async def dispatch_parallel(
             )
             return _ref_payload(job.id, result, item_summary_chars)
 
+        unsaved.append((result, name, task, effective_context, item_caller, item_goal))
         return json.loads(result.model_dump_json(exclude_none=True))
 
-    results = await asyncio.gather(*[_run_one(item) for item in items], return_exceptions=True)
+    def _save_unsaved() -> None:
+        # Cancelled with some items already finished: _dispatch_guarded saves the
+        # ones still running, these would be lost with this coroutine.
+        loop = asyncio.get_running_loop()
+        for entry in unsaved:
+            loop.run_in_executor(None, _persist_abandoned, *entry)
+
+    try:
+        results = await asyncio.gather(*[_run_one(item) for item in items], return_exceptions=True)
+    except asyncio.CancelledError:
+        _save_unsaved()
+        raise
 
     output = []
     for item, res in zip(items, results, strict=True):
@@ -1320,16 +1552,20 @@ async def dispatch_parallel(
         "findings, note any conflicts between agents, and provide actionable conclusions."
     )
     agg_config = config.agents[aggregate]
-    agg_result = await _dispatch_guarded(
-        config,
-        aggregate,
-        agg_task,
-        agg_config,
-        config.settings,
-        summary,
-        caller="dispatch_parallel",
-        goal="aggregate parallel dispatch results",
-    )
+    try:
+        agg_result = await _dispatch_guarded(
+            config,
+            aggregate,
+            agg_task,
+            agg_config,
+            config.settings,
+            summary,
+            caller="dispatch_parallel",
+            goal="aggregate parallel dispatch results",
+        )
+    except asyncio.CancelledError:
+        _save_unsaved()
+        raise
 
     return _dumps(
         {
@@ -1340,7 +1576,7 @@ async def dispatch_parallel(
     )
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def dispatch_stream(
     agent: str,
@@ -1383,6 +1619,7 @@ async def dispatch_stream(
         await ctx.info(f"Dispatching (stream) to {agent}: {task[:80]}...")
 
     progress = ProgressBuffer()
+    future: asyncio.Future[DispatchResult] | None = None
 
     def on_progress(msg: str) -> None:
         if ctx:
@@ -1420,6 +1657,11 @@ async def dispatch_stream(
 
         result = await asyncio.shield(future)
         await forward_progress()
+    except BaseException:
+        # Cancelled, or the client is gone and forwarding progress failed.
+        if future is not None:
+            _persist_when_done(future, agent, task, effective_context, caller or None, goal or None)
+        raise
     finally:
         # The worker can outlive a cancelled call. Its callbacks must stop
         # retaining progress, while its process reservation remains intact.
@@ -1446,7 +1688,7 @@ _DIALOGUE_REPLY = (
 )
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def dispatch_dialogue(
     requester: str,
@@ -1602,7 +1844,7 @@ async def dispatch_dialogue(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def add_agent(
     name: str,
@@ -1727,7 +1969,7 @@ async def add_agent(
     return _dumps(result, indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def remove_agent(
     name: str,
@@ -1754,7 +1996,7 @@ async def remove_agent(
     return _dumps({"removed": name})
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def update_agent(
     name: str,
@@ -2091,7 +2333,7 @@ def _run_owned_job(
         stop_heartbeat.set()
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def dispatch_async(
     agent: str,
@@ -2140,6 +2382,9 @@ async def dispatch_async(
 
     effective_context = _merge_group_context(config, group, context)
     store = _get_job_store()
+    # No await between this check and the record: see _reserve_session.
+    if session_id and (busy := _sync_session_error(session_id)):
+        return _dumps(_session_busy_payload(busy))
     try:
         job = store.create(
             agent,
@@ -2151,7 +2396,7 @@ async def dispatch_async(
             return_ref=return_ref,
         )
     except ActiveSessionJobError as e:
-        return _dumps({"error": str(e), "active_job_id": e.job_id})
+        return _dumps(_session_busy_payload(e))
 
     sem = _get_dispatch_limiter(config)
     agent_config = _apply_timeout(config.agents[agent], timeout_seconds)
@@ -2192,8 +2437,18 @@ def _job_text_preview(text: str) -> str:
     return " ".join(text[:120].splitlines())
 
 
-def _job_poll_payload(job: Job) -> dict:
-    """Build the MCP polling view of a job."""
+_ANSWERED_JOB_NOISE = ("progress", "progress_updated_at", "context_preview", "caller", "goal")
+
+
+def _job_poll_payload(job: Job, *, trace: bool = True) -> dict:
+    """Build the MCP polling view of a job.
+
+    ``trace=False`` drops the progress tail and the echo of the request once the
+    job has a complete answer: next to it they are only context the caller pays
+    for. A failed or unfinished (partial/blocked) job keeps them — there the
+    trace shows where the agent stopped. ``task_preview`` always stays: a client
+    may deliver a long wait later, and it then says which request this answers.
+    """
     payload = job.model_dump(
         mode="json",
         exclude_none=True,
@@ -2208,10 +2463,18 @@ def _job_poll_payload(job: Job) -> dict:
             if job.return_ref and job.status == "done" and job.result.success
             else job.result.model_dump(mode="json", exclude_none=True)
         )
+        if (
+            not trace
+            and job.status == "done"
+            and job.result.success
+            and job.result.outcome not in ("partial", "blocked")
+        ):
+            for key in _ANSWERED_JOB_NOISE:
+                payload.pop(key, None)
     return payload
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def dispatch_status(
     job_id: str,
@@ -2236,7 +2499,7 @@ async def dispatch_status(
     return _dumps(_job_poll_payload(job), indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def dispatch_wait(
     job_id: str,
@@ -2245,13 +2508,20 @@ async def dispatch_wait(
 ) -> str:
     """Block until a job completes, or until timeout_seconds elapses.
 
-    Returns the same shape as dispatch_status. If the timeout fires before
-    the job finishes, the response includes "timed_out_waiting": true and
-    the job continues running in the background — call again to keep waiting.
+    Returns the same shape as dispatch_status, without the progress trace and
+    the echo of your request once the job has a complete answer. If the timeout
+    fires before the job finishes, the response includes "timed_out_waiting":
+    true and the job continues running in the background — wait again on the
+    same job_id. The same holds when the wait itself is interrupted.
+
+    Prefer one wait close to the time the job still needs (`typical` in
+    list_agents shows how long the agent usually takes) over several short
+    ones: every extra call re-reads your whole context.
 
     Args:
         job_id: ID returned by dispatch_async.
-        timeout_seconds: Max seconds to wait (default 60, capped at 3600).
+        timeout_seconds: Max seconds to wait (default 60, capped at 3600;
+            stay under about 1500, some clients abort a silent call at 1800).
     """
     if err := _validate_ref(job_id):
         return err
@@ -2264,7 +2534,7 @@ async def dispatch_wait(
         if job is None:
             return _dumps({"error": f"Job not found: {job_id}"})
         if job.is_terminal():
-            return _dumps(_job_poll_payload(job), indent=2)
+            return _dumps(_job_poll_payload(job, trace=False), indent=2)
         if time.monotonic() >= deadline:
             d = _job_poll_payload(job)
             d["timed_out_waiting"] = True
@@ -2277,7 +2547,7 @@ async def dispatch_wait(
         await asyncio.sleep(0.25)
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def dispatch_cancel(
     job_id: str,
@@ -2360,7 +2630,7 @@ async def dispatch_cancel(
     return _dumps(payload, indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def dispatch_jobs(
     status: str = "",
@@ -2395,7 +2665,7 @@ async def dispatch_jobs(
     return _dumps([job.summary() for job in jobs], indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def fetch_result(
     ref: str,
@@ -2432,7 +2702,7 @@ async def fetch_result(
     return _dumps(payload, indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def dispatch_gc(
     max_age_days: float = 7,
@@ -2475,7 +2745,7 @@ async def dispatch_gc(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@_tool()
 @_io_guard
 async def usage_stats(
     days: int = 0,
@@ -2514,7 +2784,7 @@ async def usage_stats(
         return _dumps({"error": f"Usage report has a non-finite value: {e}"})
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def cache_stats(ctx: Context | None = None) -> str:
     """Show dispatch cache statistics: size, hit rate, TTL."""
@@ -2526,7 +2796,7 @@ async def cache_stats(ctx: Context | None = None) -> str:
     return _dumps(cache.stats(), indent=2)
 
 
-@mcp.tool()
+@_tool()
 @_config_guard
 async def cache_clear(ctx: Context | None = None) -> str:
     """Clear all cached dispatch results."""

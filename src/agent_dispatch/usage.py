@@ -28,6 +28,7 @@ Design constraints, in order:
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
@@ -445,22 +446,31 @@ def _fresh_after_session_costs(entries: list[dict]) -> list[float]:
     Keyed by (agent, caller), so the same function serves a per-agent group, a
     per-caller group and the totals: every group holds all rows of each pair it
     contains. Unmeasured runs count with cost 0.
+
+    A dispatch counts only if the session had finished by the time it *started*
+    (records carry the finish time): a parallel sibling could not have resumed
+    it. The sum is what those runs cost in full, NOT what resuming would save —
+    that is only the startup cache write, a fraction of it.
     """
     dated = ((as_float(entry.get("t"), default=math.nan), entry) for entry in entries)
     chronological = sorted(
         ((t, entry) for t, entry in dated if math.isfinite(t)), key=lambda row: row[0]
     )
-    last_session: dict[tuple[str, str], float] = {}
+    session_ends: dict[tuple[str, str], list[float]] = {}  # ascending: rows are sorted
     costs: list[float] = []
     for t, entry in chronological:
         caller = entry.get("caller")
         if not isinstance(caller, str) or not caller:
             continue
         key = (str(entry.get("agent")), caller)
-        earlier = last_session.get(key)
+        ms = as_float(entry.get("ms"))
+        # `t` is whole seconds, so the computed start can be up to 1s early.
+        start = min(t, t - ms / 1000 + 1) if 0 < ms < _MAX_PLAUSIBLE_MS else t
+        ends = session_ends.get(key, [])
+        finished = bisect.bisect_right(ends, start)
         if (
-            earlier is not None
-            and 0 <= t - earlier <= 3600
+            finished
+            and start - ends[finished - 1] <= 3600
             and not entry.get("cached")
             and "cum" not in entry
         ):
@@ -469,7 +479,7 @@ def _fresh_after_session_costs(entries: list[dict]) -> list[float]:
         # Update after matching so a dispatch can never match its own session id.
         sid = entry.get("sid")
         if isinstance(sid, str) and sid:
-            last_session[key] = t
+            session_ends.setdefault(key, []).append(t)
     return costs
 
 

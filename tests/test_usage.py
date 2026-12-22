@@ -289,6 +289,18 @@ class TestSummarize:
         assert "fresh_after_session" not in by_caller["callers"]["y"]
         assert by_caller["total"] == usage.summarize(rows)["total"]
 
+    def test_fresh_dispatch_window_ignores_parallel_siblings(self):
+        # The second run started before the first one's session existed as
+        # something to resume, so it was never a missed resume.
+        pair = {"agent": "a", "caller": "x", "sid": "s"}
+        first = {**pair, "t": 1000, "ms": 60_000, "cost": 1}
+        sibling = {**pair, "t": 1030, "ms": 80_000, "cost": 2}
+        follow_up = {**pair, "t": 1100, "ms": 69_900, "cost": 4}  # started at 1030.1
+        long_run = {**pair, "t": 5000, "ms": 3_800_000, "cost": 8}  # started at 1200
+        broken = {**pair, "t": 5001, "ms": "junk", "cost": 16}
+        total = usage.summarize([first, sibling, follow_up, long_run, broken])["total"]
+        assert total["fresh_after_session"] == {"n": 3, "cost": 28.0}
+
     def test_fresh_dispatch_window_ignores_bad_anchors_and_omits_zero_matches(self):
         pair = {"agent": "a", "caller": "x"}
         report = usage.summarize(

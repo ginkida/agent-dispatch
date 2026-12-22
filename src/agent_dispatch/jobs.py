@@ -109,15 +109,25 @@ class Job(BaseModel):
         return entry
 
 
-class ActiveSessionJobError(Exception):
+class SessionBusyError(Exception):
+    """Another turn of the requested session is in flight.
+
+    Two concurrent ``--resume`` runs of one session corrupt each other's
+    transcript, so the second one is refused. ``job_id`` names the async job
+    holding the session, or is None when a synchronous dispatch holds it.
+    """
+
+    job_id: str | None = None
+
+
+class ActiveSessionJobError(SessionBusyError):
     """A pending or running job already reserved the requested session."""
 
     def __init__(self, job: Job, age: float):
         self.job_id = job.id
-        # Name only calls that wait out the reservation. dispatch_session now
-        # refuses an active session too, but suggesting it here once sent
-        # callers into two concurrent --resume runs of one session, and it
-        # still reserves nothing of its own. dispatch_cancel is the way out when the
+        # Name only calls that wait out the reservation: suggesting
+        # dispatch_session here once sent callers into two concurrent --resume
+        # runs of one session. dispatch_cancel is the way out when the
         # job's worker is gone (a pending job is not swept for a day). The
         # text does not say "retry": a caller re-sending a request whose first
         # response was lost should collect that job's result, not run it twice.
@@ -286,14 +296,18 @@ class JobStore:
         context: str | None = None,
         caller: str | None = None,
         goal: str | None = None,
+        note: str | None = None,
     ) -> Job:
         """Persist a synchronous dispatch result as an already-finished job.
 
         Used by ``return_ref`` mode so callers can fetch the full result later
-        via ``fetch_result(ref)`` without keeping the text in their context.
+        via ``fetch_result(ref)`` without keeping the text in their context,
+        and for a result whose caller went away before it arrived (*note* says
+        so, as the record's only progress line).
         """
         now = time.time()
         job = Job(
+            progress=[note] if note else None,
             id=uuid.uuid4().hex,
             agent=agent,
             task=task,

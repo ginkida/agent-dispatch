@@ -2074,9 +2074,9 @@ class TestStatsCommand:
             totals, per_agent = result.output.split("Per agent\n")
             assert (
                 "  resumable?:  1 fresh dispatches within 1h of a session with the same "
-                "agent+caller ($0.25)"
+                "agent+caller, $0.25 in full"
             ) in totals
-            assert "upper bound" in totals and "different topics" in totals
+            assert "a fraction of it" in totals and "different topics" in totals
             assert result.output.count("resumable?:") == 1
             analytic, legacy = per_agent.split("legacy")
             assert "      why:        Missing data (x2)\n" in analytic

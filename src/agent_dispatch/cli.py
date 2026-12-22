@@ -1537,8 +1537,8 @@ def usage_stats(days: int, agent: str | None, by: str, as_json: bool) -> None:
     if resumable := total.get("fresh_after_session"):
         click.echo(
             f"  resumable?:  {resumable['n']} fresh dispatches within 1h of a session with "
-            f"the same agent+caller (${resumable['cost']:.2f}) "
-            "(upper bound, including different topics)"
+            f"the same agent+caller, ${resumable['cost']:.2f} in full "
+            "(includes different topics; a resume saves only the startup, a fraction of it)"
         )
 
     click.echo()

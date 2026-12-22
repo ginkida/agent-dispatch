@@ -168,9 +168,9 @@ def _build_system_prompt(
                 "the evidence and what you changed; list what you could not do and "
                 "why. No preamble, no restating the task.",
                 "- End your reply with one final line: `STATUS: done` (task fully "
-                "completed), `STATUS: partial` (some of it done — say what is "
-                "missing), or `STATUS: blocked` (no progress possible — say what "
-                "you need).",
+                "completed), `STATUS: partial — <what is missing>` (some of it "
+                "done), or `STATUS: blocked — <what you need>` (no progress "
+                "possible). Put the reason on that same line, nothing after it.",
             ]
         parts.append(_PROTOCOL_HEADER + "\n" + "\n".join(bullets))
     if agent.instructions.strip():
