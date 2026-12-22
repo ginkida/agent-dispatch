@@ -587,6 +587,28 @@ async def _dispatch_guarded(
     return await asyncio.shield(future)
 
 
+def _store_as_ref(result: DispatchResult, request: _Request, summary_chars: int) -> dict:
+    """Persist a live result for return_ref and build its compact payload.
+
+    The dispatch is already paid for, so a failed write (a full disk) returns
+    the whole answer inline instead of an error without it.
+    """
+    agent, task, context, caller, goal = request
+    try:
+        job = _get_job_store().create_completed(
+            agent, task, result, context=context, caller=caller, goal=goal
+        )
+    except Exception as e:  # noqa: BLE001 - disk errors, and anything serialization raises
+        logger.warning("Could not store the result of %s for return_ref", agent, exc_info=True)
+        payload = json.loads(result.model_dump_json(exclude_none=True))
+        note = f"return_ref was not honored, the full result is inline: {e}"
+        payload["hint"] = f"{result.hint} {note}" if result.hint else note
+        return payload
+    if held := _held_results.get():
+        held.forget(result)
+    return _ref_payload(job.id, result, summary_chars)
+
+
 def _apply_timeout(agent_config: AgentConfig, timeout_seconds: int) -> AgentConfig:
     """Return the agent config with a per-call timeout override applied.
 
@@ -1246,16 +1268,8 @@ async def dispatch(
         )
 
     if return_ref:
-        store = _get_job_store()
-        job = store.create_completed(
-            agent,
-            task,
-            result,
-            context=effective_context,
-            caller=caller or None,
-            goal=goal or None,
-        )
-        return _dumps(_ref_payload(job.id, result, summary_chars), indent=2)
+        request = (agent, task, effective_context, caller or None, goal or None)
+        return _dumps(_store_as_ref(result, request, summary_chars), indent=2)
 
     return result.model_dump_json(indent=2, exclude_none=True)
 
@@ -1440,6 +1454,14 @@ async def dispatch_parallel(
         for field in ("context", "caller", "goal", "response_format", "session_id"):
             if item.get(field) is not None and not isinstance(item[field], str):
                 return _dumps({"error": f"dispatches[{i}].{field} must be a string"})
+        # A lone surrogate survives json.loads but cannot be passed to the CLI or
+        # stored, and that would surface only after its siblings were started.
+        try:
+            for value in item.values():
+                if isinstance(value, str):
+                    value.encode("utf-8")
+        except UnicodeEncodeError:
+            return _dumps({"error": f"dispatches[{i}] contains invalid Unicode (lone surrogate)"})
         if item_session := item.get("session_id"):  # "" and null = a new session
             try:
                 runner._reject_flaglike("session_id", item_session)
@@ -1549,18 +1571,8 @@ async def dispatch_parallel(
             )
 
         if item_return_ref:
-            store = _get_job_store()
-            job = store.create_completed(
-                name,
-                task,
-                result,
-                context=effective_context,
-                caller=item_caller,
-                goal=item_goal,
-            )
-            if held := _held_results.get():
-                held.forget(result)
-            return _ref_payload(job.id, result, item_summary_chars)
+            request = (name, task, effective_context, item_caller, item_goal)
+            return _store_as_ref(result, request, item_summary_chars)
 
         return json.loads(result.model_dump_json(exclude_none=True))
 
