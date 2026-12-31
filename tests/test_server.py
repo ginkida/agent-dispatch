@@ -5381,6 +5381,72 @@ class TestAbandonedResults:
         assert all(awaiting.values()), awaiting
 
 
+class TestProgressReports:
+    """Claude Code aborts a call after 30 minutes without a progress notification."""
+
+    WAITING = {
+        "dispatch": {"agent": "infra", "task": "t"},
+        "dispatch_session": {"agent": "infra", "task": "t"},
+        "dispatch_parallel": {"dispatches": '[{"agent": "infra", "task": "t"}]'},
+        "dispatch_stream": {"agent": "infra", "task": "t"},
+        "dispatch_dialogue": {"requester": "infra", "responder": "db", "topic": "t"},
+        "dispatch_wait": {},
+    }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", WAITING)
+    async def test_a_waiting_call_reports_progress(self, tool, tmp_path, monkeypatch):
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        monkeypatch.setattr(server, "_PROGRESS_INTERVAL", 0.05)
+        arguments = dict(self.WAITING[tool])
+        if tool == "dispatch_wait":
+            job = server._get_job_store().create("infra", "t")
+            arguments = {"job_id": job.id, "timeout_seconds": 1}
+
+        def slow(name, *args, **kw):
+            time.sleep(0.4)
+            return _ok_dispatch_result(name, "PAID [RESOLVED]")
+
+        seen = []
+
+        async def on_progress(progress, total, message):
+            seen.append(progress)
+
+        with (
+            patch.object(server, "_get_config", return_value=_make_config(tmp_path)),
+            patch.object(server.runner, "dispatch", side_effect=slow),
+            patch.object(server.runner, "dispatch_stream", side_effect=slow),
+        ):
+            async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
+                answer = await client.call_tool(tool, arguments, progress_callback=on_progress)
+                during = len(seen)
+                await asyncio.sleep(0.2)
+        assert not answer.isError
+        assert "PAID" in answer.content[0].text or tool == "dispatch_wait"
+        assert during >= 2
+        assert seen == sorted(set(seen)), "progress must increase"
+        assert len(seen) == during, "progress after the response"
+
+    @pytest.mark.asyncio
+    async def test_a_failing_report_does_not_cost_the_result(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_PROGRESS_INTERVAL", 0.01)
+        ctx = AsyncMock()
+        ctx.report_progress.side_effect = RuntimeError("client is gone")
+
+        def slow(name, *args, **kw):
+            time.sleep(0.1)
+            return _ok_dispatch_result(name, "PAID")
+
+        with (
+            patch.object(server, "_get_config", return_value=_make_config(tmp_path)),
+            patch.object(server.runner, "dispatch", side_effect=slow),
+        ):
+            data = json.loads(await server.dispatch("infra", "t", ctx=ctx))
+        assert data["result"] == "PAID"
+        assert ctx.report_progress.await_count == 1
+
+
 class TestWaitPayload:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

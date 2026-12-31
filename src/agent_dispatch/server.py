@@ -509,9 +509,9 @@ def _keeps_results(
 ) -> Callable[..., Awaitable[str]]:
     """Save this tool's paid results if the call ends without returning them.
 
-    Claude Code aborts a tool call after 30 silent minutes (a sleeping laptop
-    is enough) and an interrupted turn cancels it too, but the worker runs on
-    and is billed. Its result used to be dropped together with the session_id.
+    An interrupted turn cancels the call, and the client may abort it (a
+    sleeping laptop is enough), but the worker runs on and is billed.
+    Its result used to be dropped together with the session_id.
     Every tool that awaits a dispatch carries this under its error guard.
     """
 
@@ -526,6 +526,49 @@ def _keeps_results(
             raise
         finally:
             _held_results.reset(token)
+
+    return wrapper
+
+
+# Well inside the shortest limit seen (Claude Code: 30 minutes on stdio, 5 on HTTP).
+_PROGRESS_INTERVAL = 60.0
+
+
+def _reports_progress(
+    fn: Callable[..., Awaitable[str]],
+) -> Callable[..., Awaitable[str]]:
+    """Tell the client about once a minute that this call is still working.
+
+    Claude Code aborts a call that sends neither a response nor a progress
+    notification for 30 minutes, while a dispatch may run for two hours. Log
+    messages (``ctx.info``) do not reset that limit — checked live — so
+    dispatch_stream was cut off as well. Every tool that waits carries this;
+    it covers the time in the queue too.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> str:
+        ctx = kwargs.get("ctx")
+        if ctx is None:
+            return await fn(*args, **kwargs)
+        started = time.monotonic()
+
+        async def beat() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(_PROGRESS_INTERVAL)
+                    elapsed = time.monotonic() - started
+                    await ctx.report_progress(
+                        round(elapsed, 3), message=f"Still working, {elapsed / 60:.0f} min"
+                    )
+            except Exception:  # noqa: BLE001 - advisory: must never cost a paid result
+                logger.debug("Stopped reporting progress", exc_info=True)
+
+        task = asyncio.create_task(beat())
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            task.cancel()
 
     return wrapper
 
@@ -1135,6 +1178,7 @@ async def inspect_group(name: str, ctx: Context | None = None) -> str:
 
 @_tool()
 @_config_guard
+@_reports_progress
 @_keeps_results
 async def dispatch(
     agent: str,
@@ -1276,6 +1320,7 @@ async def dispatch(
 
 @_tool()
 @_config_guard
+@_reports_progress
 @_keeps_results
 async def dispatch_session(
     agent: str,
@@ -1353,6 +1398,7 @@ async def dispatch_session(
 
 @_tool()
 @_config_guard
+@_reports_progress
 @_keeps_results
 async def dispatch_parallel(
     dispatches: str,
@@ -1645,6 +1691,7 @@ async def dispatch_parallel(
 
 @_tool()
 @_config_guard
+@_reports_progress
 @_keeps_results
 async def dispatch_stream(
     agent: str,
@@ -1753,6 +1800,7 @@ _DIALOGUE_REPLY = (
 
 @_tool()
 @_config_guard
+@_reports_progress
 @_keeps_results
 async def dispatch_dialogue(
     requester: str,
@@ -2561,6 +2609,7 @@ async def dispatch_status(
 
 @_tool()
 @_io_guard
+@_reports_progress
 async def dispatch_wait(
     job_id: str,
     timeout_seconds: int = 60,
@@ -2580,8 +2629,7 @@ async def dispatch_wait(
 
     Args:
         job_id: ID returned by dispatch_async.
-        timeout_seconds: Max seconds to wait (default 60, capped at 3600;
-            stay under about 1500, some clients abort a silent call at 1800).
+        timeout_seconds: Max seconds to wait (default 60, capped at 3600).
     """
     if err := _validate_ref(job_id):
         return err
