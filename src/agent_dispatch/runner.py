@@ -388,8 +388,10 @@ def _classify_failure(agent_name: str, error: str) -> tuple[str, str, str | None
     return error_type, error + advisory, hint
 
 
-def _permission_hint(agent_name: str) -> str:
+def _permission_hint(agent_name: str, denied_tools: list[str] | None = None) -> str:
     """Generate actionable hint for permission errors."""
+    if denied_tools:
+        return f"\n\nHint: {_denial_hint(agent_name, denied_tools)}"
     return (
         f"\n\nHint: Agent '{agent_name}' was denied a tool or action. "
         "The user can grant access in a terminal, with every tool the agent needs "
@@ -442,7 +444,8 @@ def _denial_hint(agent_name: str, denied_tools: list[str]) -> str:
         "The result may be incomplete — the agent could not use these tools. "
         "The user can grant access in a terminal: agent-dispatch update "
         f"{agent_name} --allowed-tools {shlex.quote(','.join(denied_tools))} "
-        "(the list replaces the current one, so add the tools it already has)."
+        "(the list replaces the current one, so add the tools it already has). "
+        "That does not help with a tool on the agent's disallowed list: it wins."
     )
 
 
@@ -689,7 +692,7 @@ def _build_error_result(
     elif denied:
         # Denied tools are a stronger signal than substring matching.
         error_type = "permission"
-        error_text += _permission_hint(agent_name)
+        error_text += _permission_hint(agent_name, denied)
     else:
         error_type, error_text, hint = _classify_failure(agent_name, error_text)
 

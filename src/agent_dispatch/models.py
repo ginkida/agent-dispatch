@@ -32,10 +32,12 @@ def check_permission_mode(mode: str | None) -> str | None:
     return None
 
 
-# How much a mode lets an agent do unasked. A mode we do not know sits between:
-# it is wider than the default as far as we can tell.
-_MODE_RANK = {"plan": 0, "default": 1, "bypassPermissions": 3}
-_UNKNOWN_MODE_RANK = 2
+# How much a mode lets an agent do unasked, as the least and the most it may be.
+# Unset is the full range: no flag is passed, and Claude Code then takes the mode
+# from the user's or the project's own settings. An unknown mode is anything
+# short of a bypass.
+_MODE_RANGE = {None: (0, 3), "plan": (0, 0), "default": (1, 1), "bypassPermissions": (3, 3)}
+_UNKNOWN_MODE_RANGE = (1, 2)
 
 
 def raised_permissions(
@@ -44,11 +46,12 @@ def raised_permissions(
     """The permission fields in which *after* may do more than *before*.
 
     Compared as the runner applies them, with the settings defaults filled in, so
-    clearing a field that falls back to a wider default counts too.
+    clearing a field that falls back to a wider default counts too. What cannot
+    be compared for certain counts as a raise.
     """
 
-    def mode(agent: AgentConfig) -> str:
-        return (agent.permission_mode or settings.default_permission_mode or "default").strip()
+    def mode(agent: AgentConfig) -> str | None:
+        return (agent.permission_mode or settings.default_permission_mode or "").strip() or None
 
     def tools(own: list[str] | None, default: list[str]) -> list[str]:
         return default if own is None else own
@@ -59,9 +62,9 @@ def raised_permissions(
 
     raised: dict[str, dict[str, object]] = {}
     old_mode, new_mode = mode(before), mode(after)
-    old_rank = _MODE_RANK.get(old_mode, _UNKNOWN_MODE_RANK)
-    new_rank = _MODE_RANK.get(new_mode, _UNKNOWN_MODE_RANK)
-    if new_mode != old_mode and (new_rank > old_rank or new_rank == _UNKNOWN_MODE_RANK == old_rank):
+    least_before = _MODE_RANGE.get(old_mode, _UNKNOWN_MODE_RANGE)[0]
+    most_after = _MODE_RANGE.get(new_mode, _UNKNOWN_MODE_RANGE)[1]
+    if new_mode != old_mode and most_after > least_before:
         raised["permission_mode"] = {"from": old_mode, "to": new_mode}
 
     old = tools(before.allowed_tools, settings.default_allowed_tools)

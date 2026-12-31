@@ -5536,6 +5536,16 @@ class TestPermissionsAreNotRaisedOverMcp:
             ({"permission_mode": "plan"}, {}, {"permission_mode": "default"}, "permission_mode"),
             ({"permission_mode": "plan"}, {}, {"permission_mode": "none"}, "permission_mode"),
             ({}, {}, {"permission_mode": "acceptEdits"}, "permission_mode"),
+            # Unset: Claude Code's own settings decide, and they may say "plan"
+            # or "bypassPermissions".
+            ({}, {}, {"permission_mode": "default"}, "permission_mode"),
+            ({"permission_mode": "default"}, {}, {"permission_mode": "none"}, "permission_mode"),
+            (
+                {},
+                {"default_disallowed_tools": ["Write"]},
+                {"disallowed_tools": ","},
+                "disallowed_tools",
+            ),
             ({"permission_mode": "a"}, {}, {"permission_mode": "b"}, "permission_mode"),
             (
                 {"permission_mode": "plan"},
@@ -5578,6 +5588,7 @@ class TestPermissionsAreNotRaisedOverMcp:
         before = path.read_text()
         out = json.loads(await server.update_agent("infra", description="new", **change))
         assert list(out["raised"]) == [field]
+        assert field in out["error"]
         assert path.read_text() == before  # nothing at all, not even the description
 
     @pytest.mark.parametrize(
@@ -5593,8 +5604,13 @@ class TestPermissionsAreNotRaisedOverMcp:
         ],
     )
     async def test_keeping_or_narrowing_works(self, tmp_path, monkeypatch, agent, change):
-        self._config(tmp_path, monkeypatch, **agent)
+        from agent_dispatch.config import load_config
+
+        path = self._config(tmp_path, monkeypatch, **agent)
         assert json.loads(await server.update_agent("infra", **change))["updated"] == "infra"
+        ((field, value),) = change.items()
+        saved = getattr(load_config(path).agents["infra"], field)
+        assert (",".join(saved) if isinstance(saved, list) else saved or "none") == value
 
     async def test_the_printed_command_does_it(self, tmp_path, monkeypatch):
         import shlex
@@ -5634,6 +5650,44 @@ class TestPermissionsAreNotRaisedOverMcp:
         assert path.read_text() == before
         out = json.loads(await server.add_agent("new", str(tmp_path), permission_mode="plan"))
         assert out["added"] == "new"
+        assert yaml.safe_load(path.read_text())["agents"]["new"]["permission_mode"] == "plan"
+
+    async def test_the_command_keeps_the_limits_of_the_same_request(self, tmp_path, monkeypatch):
+        import shlex
+
+        from click.testing import CliRunner
+
+        from agent_dispatch.cli import cli
+        from agent_dispatch.config import load_config
+
+        path = self._config(
+            tmp_path,
+            monkeypatch,
+            {"default_disallowed_tools": ["Write"]},
+            permission_mode="plan",
+            allowed_tools=["Bash", "Read"],
+        )
+        for denied, expected in (("Edit", ["Edit"]), (",", [])):
+            out = json.loads(
+                await server.update_agent(
+                    "infra",
+                    permission_mode="bypassPermissions",
+                    allowed_tools="Read",
+                    disallowed_tools=denied,
+                )
+            )
+            argv = shlex.split(out["hint"].split("in a terminal: ")[1])
+            assert CliRunner().invoke(cli, argv[1:]).exit_code == 0
+            agent = load_config(path).agents["infra"]
+            assert (agent.permission_mode, agent.allowed_tools) == ("bypassPermissions", ["Read"])
+            assert agent.disallowed_tools == expected
+            path.write_text(path.read_text().replace("bypassPermissions", "plan"))
+
+    async def test_the_setting_is_not_part_of_the_cache_key(self, tmp_path):
+        config = _make_config(tmp_path)
+        key = server._cache_config_key(config, "infra")
+        config.settings.mcp_can_raise_permissions = True
+        assert server._cache_config_key(config, "infra") == key
 
     async def test_the_setting_turns_it_off(self, tmp_path, monkeypatch):
         self._config(tmp_path, monkeypatch, {"mcp_can_raise_permissions": True})
@@ -5656,3 +5710,20 @@ async def test_dialogue_gives_the_requester_the_whole_topic_once(tmp_path: Path)
     ):
         await server.dispatch_dialogue("infra", "db", topic, max_rounds=2)
     assert contexts == {"infra": [topic, None], "db": [None, None]}
+
+
+async def test_dialogue_repeats_the_topic_when_there_is_no_session_to_resume(tmp_path: Path):
+    config = _make_config(tmp_path)
+    seen = []
+
+    def fake_dispatch(name, task, agent_config, settings, context=None, session_id=None, **kw):
+        if name == "infra":
+            seen.append(context)
+        return DispatchResult(agent=name, success=True, result="go on")
+
+    with (
+        patch.object(server, "_get_config", return_value=config),
+        patch("agent_dispatch.server.runner.dispatch", side_effect=fake_dispatch),
+    ):
+        await server.dispatch_dialogue("infra", "db", "the topic", max_rounds=2)
+    assert seen == ["the topic", "the topic"]

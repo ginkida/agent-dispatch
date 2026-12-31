@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `disallowed_tools`) is refused with the `agent-dispatch update` command for
   the user to run. Something a session has read could talk it into such a call.
   Set `mcp_can_raise_permissions: true` to keep the old behavior.
-- Hints about denied tools give that command and no longer suggest
-  `bypassPermissions`.
+- Hints about denied tools in a dispatch result name those tools in that command
+  and no longer suggest `bypassPermissions`.
 
 ### Fixed
 - `dispatch_dialogue`: the requester saw only the first 200 characters of the

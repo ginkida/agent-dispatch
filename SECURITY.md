@@ -48,8 +48,9 @@ mind, the security-relevant areas are:
   read could talk it into the call. This is a guard rail, not a boundary. A
   session that may run shell commands can run the CLI or edit `agents.yaml`,
   subject to its own permission prompts. A session can also remove an agent and
-  add it again, which leaves it with the defaults from `settings`: put limits
-  that must always hold in `default_disallowed_tools`.
+  add it again, which leaves it with the defaults from `settings`, so put the
+  limits you want for new agents in `default_disallowed_tools`. An agent with
+  its own `disallowed_tools` does not inherit that list: repeat them there.
 - A dispatched agent running with broad permissions can, in principle, start
   its own `claude`/dispatch chain. Recursion depth (`AGENT_DISPATCH_DEPTH`,
   bounded by `max_dispatch_depth`) is **best-effort**: it crosses the process

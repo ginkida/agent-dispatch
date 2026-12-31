@@ -75,6 +75,11 @@ class TestErrorClassification:
         assert "bypassPermissions" not in hint  # a model reads it: least privilege only
         assert "allowed-tools" in hint
 
+    def test_permission_hint_names_the_denied_tools_only(self):
+        hint = _permission_hint("infra", ["WebFetch", "x; touch /tmp/y"])
+        assert "--allowed-tools 'WebFetch,x; touch /tmp/y'" in hint
+        assert "Bash" not in hint and "bypassPermissions" not in hint
+
     def test_classify_error_handles_none(self):
         """A1: don't crash on None input."""
         assert _classify_error(None) == "cli_error"

@@ -101,7 +101,7 @@ mcp = FastMCP(
         "sending the task again. A call still queued for a free slot is dropped.\n\n"
         "PERMISSIONS: a result may include denied_tools + hint — the agent "
         "finished but some tool calls were blocked, so the answer may be "
-        "incomplete. Only the user can grant more access, in a terminal: show them "
+        "incomplete. By default only the user can grant more access, in a terminal: show them "
         "the command from the hint, then re-dispatch.\n\n"
         "ASYNC DISPATCH (don't block on long tasks):\n"
         "- dispatch_async(agent, task, group?, session_id?, return_ref?) — "
@@ -334,7 +334,13 @@ def _cache_config_key(config: DispatchConfig, agent: str) -> str:
     Capture once before awaiting work and reuse for both lookup and insertion.
     """
     return config.agents[agent].model_dump_json() + config.settings.model_dump_json(
-        exclude={"cache", "max_concurrency", "job_retention_days", "usage_log"},
+        exclude={
+            "cache",
+            "max_concurrency",
+            "job_retention_days",
+            "usage_log",
+            "mcp_can_raise_permissions",
+        },
     )
 
 
@@ -1910,7 +1916,7 @@ async def dispatch_dialogue(
             config.settings,
             # The requester's session starts here, and the goal below carries only
             # the first 200 characters of what it is asked to discuss.
-            topic if round_num == 1 else None,
+            topic if session_requester is None else None,
             session_id=session_requester,
             caller=responder,
             goal=topic[:200],
@@ -1994,9 +2000,9 @@ async def add_agent(
             settings.default_max_budget_usd — that is "no limit" only when the
             setting is unset too.
         permission_mode: Permission mode for the claude CLI (e.g. plan). Leave
-            empty for the settings default. Anything wider than the defaults
-            is refused here, in this field and the next two: the user grants it
-            in a terminal.
+            empty for the settings default. Unless the settings allow it,
+            anything wider than the defaults is refused here, in this field and
+            the next two: the user grants it in a terminal.
         allowed_tools: Comma-separated list of tools the agent may use without
             asking (e.g. "Read,Grep"). Leave empty for the settings default.
         disallowed_tools: Comma-separated list of disallowed tools.
@@ -2141,8 +2147,9 @@ async def update_agent(
     pass "none". To clear a list field (allowed_tools, disallowed_tools),
     pass "none".
 
-    Permissions can only be kept or narrowed here. A change that lets the agent
-    do more is refused, with the command for the user to run in a terminal.
+    Unless the settings allow it, permissions can only be kept or narrowed here.
+    A change that lets the agent do more is refused whole, with the command for
+    the user to run in a terminal.
 
     Args:
         name: Agent name to update.
@@ -2225,12 +2232,20 @@ def _refuse_raise(
     raised = raised_permissions(before, after, config.settings)
     if not raised:
         return None
+    # Every permission field of the request, not only the raised ones: a limit
+    # asked for in the same call must not get lost on the way to the terminal.
+    fields = [
+        field
+        for field in ("permission_mode", "allowed_tools", "disallowed_tools")
+        if getattr(after, field) != getattr(before, field)
+    ]
     command = ["agent-dispatch", "update", name]
-    for field in raised:
+    for field in fields:
         value = getattr(after, field)
-        text = ",".join(value) if isinstance(value, list) else value
-        command += ["--" + field.replace("_", "-"), text or "none"]
-    first = "Add the agent without these fields. " if new else ""
+        # The CLI reads "none" as "use the default" and "," as an empty list.
+        text = (",".join(value) or ",") if isinstance(value, list) else (value or "none")
+        command += ["--" + field.replace("_", "-"), text]
+    first = f"Add the agent without {', '.join(fields)}. " if new else ""
     ask = f"{first}If the user agrees, they run this in a terminal: {shlex.join(command)}"
     return _dumps(
         {

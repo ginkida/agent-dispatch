@@ -425,7 +425,7 @@ An agent added this way gets the permissions in `settings` at most. See [`update
 
 Update an existing agent's configuration. Only non-empty fields are changed. Pass `"none"` to clear a field.
 
-**Permissions can be kept or narrowed here, not widened.** A change to `permission_mode`, `allowed_tools` or `disallowed_tools` that lets the agent do more is refused and nothing is saved. The answer has the fields in `raised` and, in `hint`, the `agent-dispatch update ...` command for you to run in a terminal. To let sessions widen permissions as before 0.21.0, set `mcp_can_raise_permissions: true` under `settings` in `agents.yaml`.
+**Permissions can be kept or narrowed here, not widened.** A change to `permission_mode`, `allowed_tools` or `disallowed_tools` that lets the agent do more is refused and nothing is saved. So is a change that cannot be compared for certain: an unset mode comes from Claude Code's own settings, and tool rules are compared by name, not by pattern. The answer has the fields in `raised` and, in `hint`, the `agent-dispatch update ...` command for you to run in a terminal. To let sessions widen permissions as before 0.21.0, set `mcp_can_raise_permissions: true` under `settings` in `agents.yaml`.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
