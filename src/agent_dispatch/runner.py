@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -391,8 +392,8 @@ def _permission_hint(agent_name: str) -> str:
     """Generate actionable hint for permission errors."""
     return (
         f"\n\nHint: Agent '{agent_name}' was denied a tool or action. "
-        "To fix, configure permissions in agents.yaml:\n"
-        f"  agent-dispatch update {agent_name} --permission-mode bypassPermissions\n"
+        "The user can grant access in a terminal, with every tool the agent needs "
+        "(the list replaces the current one):\n"
         f"  agent-dispatch update {agent_name} "
         "--allowed-tools Bash,Read,Edit,Write,Glob,Grep"
     )
@@ -439,10 +440,9 @@ def _denial_hint(agent_name: str, denied_tools: list[str]) -> str:
     return (
         f"{len(denied_tools)} tool call(s) were denied by permissions: {tools}. "
         "The result may be incomplete — the agent could not use these tools. "
-        f"To grant access: update_agent(name='{agent_name}', "
-        f"allowed_tools='{','.join(denied_tools)}') or "
-        f"permission_mode='bypassPermissions' "
-        f"(CLI: agent-dispatch update {agent_name} --allowed-tools ...)."
+        "The user can grant access in a terminal: agent-dispatch update "
+        f"{agent_name} --allowed-tools {shlex.quote(','.join(denied_tools))} "
+        "(the list replaces the current one, so add the tools it already has)."
     )
 
 

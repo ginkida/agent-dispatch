@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import math
+import shlex
 import sys
 import threading
 import time
@@ -46,6 +47,7 @@ from .models import (
     DispatchResult,
     Settings,
     check_permission_mode,
+    raised_permissions,
     validate_agent_name,
 )
 from .progress import ProgressBuffer
@@ -99,8 +101,8 @@ mcp = FastMCP(
         "sending the task again. A call still queued for a free slot is dropped.\n\n"
         "PERMISSIONS: a result may include denied_tools + hint — the agent "
         "finished but some tool calls were blocked, so the answer may be "
-        "incomplete. Grant access via update_agent(allowed_tools=...) or "
-        "permission_mode='bypassPermissions', then re-dispatch.\n\n"
+        "incomplete. Only the user can grant more access, in a terminal: show them "
+        "the command from the hint, then re-dispatch.\n\n"
         "ASYNC DISPATCH (don't block on long tasks):\n"
         "- dispatch_async(agent, task, group?, session_id?, return_ref?) — "
         "start a background job and return job_id. A pending or running job for the supplied "
@@ -1906,6 +1908,9 @@ async def dispatch_dialogue(
             req_task,
             req_config,
             config.settings,
+            # The requester's session starts here, and the goal below carries only
+            # the first 200 characters of what it is asked to discuss.
+            topic if round_num == 1 else None,
             session_id=session_requester,
             caller=responder,
             goal=topic[:200],
@@ -1988,12 +1993,14 @@ async def add_agent(
         max_budget_usd: Max cost in USD per dispatch. 0 or omitted inherits
             settings.default_max_budget_usd — that is "no limit" only when the
             setting is unset too.
-        permission_mode: Permission mode for the claude CLI
-            (e.g. default, plan, bypassPermissions). Leave empty for default.
-        allowed_tools: Comma-separated list of allowed tools
-            (e.g. "Bash,Read,Edit"). Leave empty for no restrictions.
+        permission_mode: Permission mode for the claude CLI (e.g. plan). Leave
+            empty for the settings default. Anything wider than the defaults
+            is refused here, in this field and the next two: the user grants it
+            in a terminal.
+        allowed_tools: Comma-separated list of tools the agent may use without
+            asking (e.g. "Read,Grep"). Leave empty for the settings default.
         disallowed_tools: Comma-separated list of disallowed tools.
-            Leave empty for no restrictions.
+            Leave empty for the settings default.
         capabilities: Comma-separated task labels describing what the agent is
             good at (e.g. "docker_logs,deploy_debug"). Surfaced in list_agents /
             inspect_agent to help callers pick the right agent.
@@ -2043,7 +2050,7 @@ async def add_agent(
         if name in config.agents:
             return _dumps({"error": f"Agent '{name}' already exists. Remove it first."})
 
-        config.agents[name] = AgentConfig(
+        added = AgentConfig(
             directory=dir_path,
             description=desc,
             timeout=timeout or 300,
@@ -2055,6 +2062,9 @@ async def add_agent(
             risky_capabilities=parsed_risky_capabilities,
             instructions=instructions.strip(),
         )
+        if err := _refuse_raise(name, AgentConfig(directory=dir_path), added, config, new=True):
+            return err
+        config.agents[name] = added
         save_config(config)
     _invalidate_agent_cache(config, name)
 
@@ -2131,6 +2141,9 @@ async def update_agent(
     pass "none". To clear a list field (allowed_tools, disallowed_tools),
     pass "none".
 
+    Permissions can only be kept or narrowed here. A change that lets the agent
+    do more is refused, with the command for the user to run in a terminal.
+
     Args:
         name: Agent name to update.
         description: New description.
@@ -2159,7 +2172,8 @@ async def update_agent(
             available = ", ".join(config.agents.keys()) or "(none)"
             return _dumps({"error": f"Agent '{name}' not found. Available: {available}"})
 
-        agent = config.agents[name]
+        before = config.agents[name]
+        agent = before.model_copy()
         # No await inside the lock. Every tool coroutine runs on the same
         # event-loop thread and ProcessLock's inner guard is a threading.RLock —
         # which is re-entrant *per thread*, so a second update_agent suspended
@@ -2182,7 +2196,10 @@ async def update_agent(
 
         if not updated:
             return _dumps({"error": "Nothing to update. Pass at least one non-empty field."})
+        if err := _refuse_raise(name, before, agent, config):
+            return err
 
+        config.agents[name] = agent
         save_config(config)
     _invalidate_agent_cache(config, name)
 
@@ -2192,6 +2209,38 @@ async def update_agent(
         await ctx.info(f"Updated agent '{name}': {', '.join(updated)}")
 
     return _dumps({"updated": name, "fields": updated}, indent=2)
+
+
+def _refuse_raise(
+    name: str, before: AgentConfig, after: AgentConfig, config: DispatchConfig, new: bool = False
+) -> str | None:
+    """Error JSON when a tool call would widen an agent's permissions, else None.
+
+    A guard rail, not a boundary: a session that can run shell commands can run
+    the CLI too. But that command goes through the user's own permission prompt
+    and says what it does.
+    """
+    if config.settings.mcp_can_raise_permissions:
+        return None
+    raised = raised_permissions(before, after, config.settings)
+    if not raised:
+        return None
+    command = ["agent-dispatch", "update", name]
+    for field in raised:
+        value = getattr(after, field)
+        text = ",".join(value) if isinstance(value, list) else value
+        command += ["--" + field.replace("_", "-"), text or "none"]
+    first = "Add the agent without these fields. " if new else ""
+    ask = f"{first}If the user agrees, they run this in a terminal: {shlex.join(command)}"
+    return _dumps(
+        {
+            "error": f"Not changed: this would give agent '{name}' more permissions "
+            f"({', '.join(raised)}), which only the user can do.",
+            "raised": raised,
+            "hint": ask,
+        },
+        indent=2,
+    )
 
 
 def _apply_agent_updates(

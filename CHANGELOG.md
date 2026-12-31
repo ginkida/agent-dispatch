@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`add_agent` and `update_agent` no longer widen permissions.** A call that
+  would let an agent do more (`permission_mode`, `allowed_tools`,
+  `disallowed_tools`) is refused with the `agent-dispatch update` command for
+  the user to run. Something a session has read could talk it into such a call.
+  Set `mcp_can_raise_permissions: true` to keep the old behavior.
+- Hints about denied tools give that command and no longer suggest
+  `bypassPermissions`.
+
+### Fixed
+- `dispatch_dialogue`: the requester saw only the first 200 characters of the
+  topic. It now gets all of it in its first turn.
+
+### Security
+- Releases are built with pinned, hash-checked tools, in a job that has no right
+  to publish.
+
 ## [0.20.2] - 2026-12-31
 
 ### Security

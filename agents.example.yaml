@@ -121,6 +121,9 @@ settings:
   # default_max_budget_usd: 1.0   # spend cap per dispatch, passed to claude as --max-budget-usd
                                   # (a run stopped at the cap fails with error_type: budget)
   # default_permission_mode: bypassPermissions  # inherited by agents without override
+  # mcp_can_raise_permissions: true  # OFF by default: the MCP tools add_agent and
+                                   # update_agent can narrow permissions but not widen
+                                   # them; that takes `agent-dispatch update` in a terminal
   # default_allowed_tools:         # inherited by agents without override
   #   - Bash
   #   - Read

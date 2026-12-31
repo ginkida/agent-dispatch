@@ -1,0 +1,5 @@
+# What builds a release. After a change, regenerate requirements.txt:
+#   uv pip compile --universal --python-version 3.10 --generate-hashes \
+#     .github/release-tools/requirements.in -o .github/release-tools/requirements.txt
+build
+hatchling

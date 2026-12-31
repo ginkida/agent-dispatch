@@ -46,8 +46,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Build wheel and source distribution
         run: |
-          python -m pip install build twine
-          python -m build
+          python -m pip install --require-hashes -r .github/release-tools/requirements.txt
+          python -m build --no-isolation
+          python -m pip install twine
           python -m twine check dist/*
       - name: Install wheel into a clean environment
         run: |

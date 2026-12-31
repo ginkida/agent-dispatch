@@ -32,6 +32,50 @@ def check_permission_mode(mode: str | None) -> str | None:
     return None
 
 
+# How much a mode lets an agent do unasked. A mode we do not know sits between:
+# it is wider than the default as far as we can tell.
+_MODE_RANK = {"plan": 0, "default": 1, "bypassPermissions": 3}
+_UNKNOWN_MODE_RANK = 2
+
+
+def raised_permissions(
+    before: AgentConfig, after: AgentConfig, settings: Settings
+) -> dict[str, dict[str, object]]:
+    """The permission fields in which *after* may do more than *before*.
+
+    Compared as the runner applies them, with the settings defaults filled in, so
+    clearing a field that falls back to a wider default counts too.
+    """
+
+    def mode(agent: AgentConfig) -> str:
+        return (agent.permission_mode or settings.default_permission_mode or "default").strip()
+
+    def tools(own: list[str] | None, default: list[str]) -> list[str]:
+        return default if own is None else own
+
+    def covered(tool: str, by: list[str]) -> bool:
+        # "Bash" includes "Bash(git log:*)".
+        return tool in by or ("(" in tool and tool.split("(", 1)[0] in by)
+
+    raised: dict[str, dict[str, object]] = {}
+    old_mode, new_mode = mode(before), mode(after)
+    old_rank = _MODE_RANK.get(old_mode, _UNKNOWN_MODE_RANK)
+    new_rank = _MODE_RANK.get(new_mode, _UNKNOWN_MODE_RANK)
+    if new_mode != old_mode and (new_rank > old_rank or new_rank == _UNKNOWN_MODE_RANK == old_rank):
+        raised["permission_mode"] = {"from": old_mode, "to": new_mode}
+
+    old = tools(before.allowed_tools, settings.default_allowed_tools)
+    new = tools(after.allowed_tools, settings.default_allowed_tools)
+    if not all(covered(tool, old) for tool in new):
+        raised["allowed_tools"] = {"from": old, "to": new}
+
+    old = tools(before.disallowed_tools, settings.default_disallowed_tools)
+    new = tools(after.disallowed_tools, settings.default_disallowed_tools)
+    if not all(covered(tool, new) for tool in old):
+        raised["disallowed_tools"] = {"from": old, "to": new}
+    return raised
+
+
 class AgentConfig(BaseModel):
     """Configuration for a single agent.
 
@@ -140,6 +184,10 @@ class Settings(BaseModel):
     # timeout hint's suggested value). Owner-only, rotated at ~2 MB, and
     # written with a single atomic append so concurrent servers can share it.
     usage_log: bool = True
+    # Let the MCP tools widen an agent's permissions. Off by default: what a
+    # session reads (a web page, an email) can talk it into calling update_agent,
+    # and that call looks harmless. From a terminal it is always possible.
+    mcp_can_raise_permissions: bool = False
 
 
 def validate_agent_name(name: str) -> str:

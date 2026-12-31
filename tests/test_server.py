@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import yaml
 
 from agent_dispatch import server, usage
 from agent_dispatch.models import (
@@ -826,6 +827,7 @@ class TestAddRemoveAgent:
         from agent_dispatch.config import load_config
 
         config_file = tmp_path / "agents.yaml"
+        config_file.write_text("settings: {mcp_can_raise_permissions: true}\n")
         os.environ["AGENT_DISPATCH_CONFIG"] = str(config_file)
         try:
             agent_dir = tmp_path / "secured"
@@ -946,6 +948,7 @@ class TestUpdateAgent:
         from agent_dispatch.config import load_config
 
         config_file = tmp_path / "agents.yaml"
+        config_file.write_text("settings: {mcp_can_raise_permissions: true}\n")
         os.environ["AGENT_DISPATCH_CONFIG"] = str(config_file)
         try:
             agent_dir = tmp_path / "proj"
@@ -977,6 +980,7 @@ class TestUpdateAgent:
         from agent_dispatch.config import load_config
 
         config_file = tmp_path / "agents.yaml"
+        config_file.write_text("settings: {mcp_can_raise_permissions: true}\n")
         os.environ["AGENT_DISPATCH_CONFIG"] = str(config_file)
         try:
             agent_dir = tmp_path / "proj"
@@ -3835,7 +3839,7 @@ class TestConfigMutationInvalidatesCache:
         # Repointing / re-permissioning the agent invalidates its answers: the
         # cache key knows the NAME, not the directory or permission set.
         with patch.dict("os.environ", {"AGENT_DISPATCH_CONFIG": str(cfg_file)}):
-            await server.update_agent("infra", permission_mode="bypassPermissions")
+            await server.update_agent("infra", permission_mode="plan")
 
         with (
             patch.object(server, "_get_config", return_value=config),
@@ -4028,6 +4032,7 @@ class TestUpdateAgentLockDiscipline:
     @pytest.mark.asyncio
     async def test_permission_warning_still_reaches_the_caller(self, tmp_path: Path):
         config = _make_config(tmp_path)
+        config.settings.mcp_can_raise_permissions = True
         from agent_dispatch.config import save_config
 
         cfg_file = tmp_path / "agents.yaml"
@@ -5511,3 +5516,143 @@ class TestPlainTextResults:
 @pytest.mark.parametrize("text", ["{", '[{"task": ' + "[" * 200_000, "[" + "9" * 5000])
 async def test_parallel_answers_unreadable_json_with_an_error(text):
     assert "Invalid JSON" in json.loads(await server.dispatch_parallel(text))["error"]
+
+
+class TestPermissionsAreNotRaisedOverMcp:
+    """A session can narrow an agent's permissions; widening them is the user's."""
+
+    @staticmethod
+    def _config(tmp_path: Path, monkeypatch, settings: dict | None = None, **agent) -> Path:
+        path = tmp_path / "agents.yaml"
+        data = {"agents": {"infra": {"directory": str(tmp_path), **agent}}}
+        path.write_text(yaml.safe_dump({**data, "settings": settings or {}}))
+        monkeypatch.setenv("AGENT_DISPATCH_CONFIG", str(path))
+        return path
+
+    @pytest.mark.parametrize(
+        ("agent", "settings", "change", "field"),
+        [
+            ({}, {}, {"permission_mode": "bypassPermissions"}, "permission_mode"),
+            ({"permission_mode": "plan"}, {}, {"permission_mode": "default"}, "permission_mode"),
+            ({"permission_mode": "plan"}, {}, {"permission_mode": "none"}, "permission_mode"),
+            ({}, {}, {"permission_mode": "acceptEdits"}, "permission_mode"),
+            ({"permission_mode": "a"}, {}, {"permission_mode": "b"}, "permission_mode"),
+            (
+                {"permission_mode": "plan"},
+                {"default_permission_mode": "bypassPermissions"},
+                {"permission_mode": "none"},
+                "permission_mode",
+            ),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read,Bash"}, "allowed_tools"),
+            (
+                {"allowed_tools": ["Bash(git log:*)"]},
+                {},
+                {"allowed_tools": "Bash"},
+                "allowed_tools",
+            ),
+            (
+                {"allowed_tools": []},
+                {"default_allowed_tools": ["Bash"]},
+                {"allowed_tools": "none"},
+                "allowed_tools",
+            ),
+            ({"disallowed_tools": ["Bash"]}, {}, {"disallowed_tools": "none"}, "disallowed_tools"),
+            (
+                {"disallowed_tools": ["Bash"]},
+                {},
+                {"disallowed_tools": "Bash(rm:*)"},
+                "disallowed_tools",
+            ),
+            (
+                {},
+                {"default_disallowed_tools": ["Bash"]},
+                {"disallowed_tools": "Write"},
+                "disallowed_tools",
+            ),
+        ],
+    )
+    async def test_a_raise_is_refused_whole(
+        self, tmp_path, monkeypatch, agent, settings, change, field
+    ):
+        path = self._config(tmp_path, monkeypatch, settings, **agent)
+        before = path.read_text()
+        out = json.loads(await server.update_agent("infra", description="new", **change))
+        assert list(out["raised"]) == [field]
+        assert path.read_text() == before  # nothing at all, not even the description
+
+    @pytest.mark.parametrize(
+        ("agent", "change"),
+        [
+            ({"permission_mode": "bypassPermissions"}, {"permission_mode": "acceptEdits"}),
+            ({"permission_mode": "bypassPermissions"}, {"permission_mode": "none"}),
+            ({"permission_mode": "bypassPermissions"}, {"permission_mode": "bypassPermissions"}),
+            ({}, {"permission_mode": "plan"}),
+            ({"allowed_tools": ["Read", "Bash"]}, {"allowed_tools": "Read,Bash(git log:*)"}),
+            ({"allowed_tools": ["Read"]}, {"allowed_tools": "none"}),
+            ({"disallowed_tools": ["Bash(rm:*)"]}, {"disallowed_tools": "Bash,Write"}),
+        ],
+    )
+    async def test_keeping_or_narrowing_works(self, tmp_path, monkeypatch, agent, change):
+        self._config(tmp_path, monkeypatch, **agent)
+        assert json.loads(await server.update_agent("infra", **change))["updated"] == "infra"
+
+    async def test_the_printed_command_does_it(self, tmp_path, monkeypatch):
+        import shlex
+
+        from click.testing import CliRunner
+
+        from agent_dispatch.cli import cli
+        from agent_dispatch.config import load_config
+
+        path = self._config(tmp_path, monkeypatch, permission_mode="plan", disallowed_tools=["X"])
+        out = json.loads(
+            await server.update_agent(
+                "infra",
+                permission_mode="bypassPermissions",
+                allowed_tools="Bash(git log:*),Read; touch /tmp/x",
+                disallowed_tools="none",
+            )
+        )
+        argv = shlex.split(out["hint"].split("in a terminal: ")[1])
+        assert argv[0] == "agent-dispatch"
+        assert CliRunner().invoke(cli, argv[1:]).exit_code == 0
+        agent = load_config(path).agents["infra"]
+        assert agent.permission_mode == "bypassPermissions"
+        assert agent.allowed_tools == ["Bash(git log:*)", "Read; touch /tmp/x"]
+        assert agent.disallowed_tools is None
+
+    async def test_a_new_agent_gets_the_defaults_at_most(self, tmp_path, monkeypatch):
+        path = self._config(tmp_path, monkeypatch, {"default_disallowed_tools": ["Bash"]})
+        before = path.read_text()
+        for change in (
+            {"permission_mode": "bypassPermissions"},
+            {"allowed_tools": "Bash"},
+            {"disallowed_tools": "Write"},
+        ):
+            out = json.loads(await server.add_agent("new", str(tmp_path), **change))
+            assert list(out["raised"]) == list(change)
+        assert path.read_text() == before
+        out = json.loads(await server.add_agent("new", str(tmp_path), permission_mode="plan"))
+        assert out["added"] == "new"
+
+    async def test_the_setting_turns_it_off(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch, {"mcp_can_raise_permissions": True})
+        out = json.loads(await server.update_agent("infra", permission_mode="bypassPermissions"))
+        assert out["updated"] == "infra"
+
+
+async def test_dialogue_gives_the_requester_the_whole_topic_once(tmp_path: Path):
+    config = _make_config(tmp_path)
+    topic = "check migrations " + "x" * 300 + " only on staging"
+    contexts: dict[str, list] = {"infra": [], "db": []}
+
+    def fake_dispatch(name, task, agent_config, settings, context=None, session_id=None, **kw):
+        contexts[name].append(context)
+        return DispatchResult(agent=name, success=True, result="go on", session_id=f"s-{name}")
+
+    with (
+        patch.object(server, "_get_config", return_value=config),
+        patch("agent_dispatch.server.runner.dispatch", side_effect=fake_dispatch),
+    ):
+        await server.dispatch_dialogue("infra", "db", topic, max_rounds=2)
+    assert contexts == {"infra": [topic, None], "db": [None, None]}

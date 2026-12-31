@@ -412,16 +412,20 @@ Register a new project directory as an agent. Description is auto-generated from
 | `description` | string | no | What this agent can do — auto-generated if empty |
 | `timeout` | int | no | Timeout in seconds (0 = 300; this is a literal default, not `settings.default_timeout`) |
 | `max_budget_usd` | float | no | Finite max cost in USD per dispatch (0 = inherit `settings.default_max_budget_usd`; no cap only when that is unset too) |
-| `permission_mode` | string | no | Permission mode (e.g. `default`, `plan`, `bypassPermissions`) |
+| `permission_mode` | string | no | Permission mode (e.g. `plan`). See the note below |
 | `allowed_tools` | string | no | Comma-separated allowed tools (e.g. `"Bash,Read,Edit"`) |
 | `disallowed_tools` | string | no | Comma-separated disallowed tools |
 | `capabilities` | string | no | Comma-separated capability labels (e.g. `"docker_logs,deploy_debug"`) |
 | `risky_capabilities` | string | no | Comma-separated high-risk labels (e.g. `"restart_services"`) |
 | `instructions` | string | no | Standing orders appended to the agent's system prompt on every dispatch (see [the dispatch protocol](#dispatch)) |
 
+An agent added this way gets the permissions in `settings` at most. See [`update_agent`](#update_agent).
+
 ### `update_agent`
 
 Update an existing agent's configuration. Only non-empty fields are changed. Pass `"none"` to clear a field.
+
+**Permissions can be kept or narrowed here, not widened.** A change to `permission_mode`, `allowed_tools` or `disallowed_tools` that lets the agent do more is refused and nothing is saved. The answer has the fields in `raised` and, in `hint`, the `agent-dispatch update ...` command for you to run in a terminal. To let sessions widen permissions as before 0.21.0, set `mcp_can_raise_permissions: true` under `settings` in `agents.yaml`.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -561,7 +565,7 @@ Failures are deterministic: check `success`, then branch on `error_type`.
 
 | `error_type` | Meaning | Recovery |
 |--------------|---------|----------|
-| `permission` | A tool call was denied | `update_agent(name, allowed_tools="Bash,Read")` (least privilege) or `update_agent(name, permission_mode="bypassPermissions")`, then re-dispatch. The `error` text includes a hint with the exact fix. |
+| `permission` | A tool call was denied | The user runs `agent-dispatch update <name> --allowed-tools "Bash,Read"` in a terminal (the list replaces the current one), then re-dispatch. The `error` text includes a hint with the exact fix. |
 | `timeout` | Process group killed at the timeout | Resume the partial work: `dispatch_session(agent, "Continue where you left off", session_id=<from the error text>)`. Or retry with a bigger `timeout_seconds=` — once the journal has history the error names the value that would have covered this agent's p90 — or use `dispatch_async`. Both ordinary and streaming dispatches preserve a complete CLI result received before termination; a successful result includes a cleanup `hint`. Partial output remains a timeout. |
 | `not_found` | Agent directory or `claude` CLI missing | `list_agents()` → check `healthy`. Re-add the agent with an existing path, or run `agent-dispatch doctor` to find what's missing. |
 | `recursion` | Dispatch nesting exceeded `max_dispatch_depth` (default 3) | Don't dispatch from dispatched agents; if the nesting is intentional, raise `max_dispatch_depth` in settings. |
@@ -642,6 +646,7 @@ settings:
   # usage_log: true         # record every dispatch in usage.jsonl (cost, duration, outcome).
   #                         # Powers `agent-dispatch stats`, the `typical` block and the
   #                         # measured timeout suggestion. false = record nothing.
+  # mcp_can_raise_permissions: true  # let add_agent / update_agent widen permissions (default: false)
   # job_retention_days: 30  # 0 (default) = never prune. See "Job retention" below.
   cache:
     enabled: true

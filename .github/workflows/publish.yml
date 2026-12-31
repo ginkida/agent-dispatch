@@ -4,34 +4,50 @@ on:
   release:
     types: [published]
 
-# Default to no privileges; the publish job opts into exactly what it needs.
+# Default to no privileges; each job opts into exactly what it needs.
 permissions: {}
 
 jobs:
-  publish:
+  # Apart from the publish job: build tools must not run where the OIDC token is.
+  build:
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
-      id-token: write   # OIDC token for PyPI Trusted Publisher
       contents: read    # checkout the tagged source
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
+      # --no-isolation: an isolated build would fetch the newest hatchling.
       - name: Build
         run: |
-          pip install build
-          python -m build
+          python -m pip install --require-hashes -r .github/release-tools/requirements.txt
+          python -m build --no-isolation
 
-      # Keep this current with the build backend. The pinned action bundles its
-      # own twine, and twine rejects a Metadata-Version it does not know: the
-      # v0.13.0 publish failed because hatchling 1.32 emits `Metadata-Version:
-      # 2.5` while the previous pin (Feb 2026) shipped twine 6.1.0 / packaging
-      # 25.0. `python -m build` resolves the newest hatchling at build time, so
-      # this drifts on its own with no repo change — see the release checklist's
-      # `twine check` step, which catches it before a tag is cut.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # OIDC token for PyPI Trusted Publisher
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist/
+
+      # The pinned action bundles its own twine, and twine rejects a
+      # Metadata-Version it does not know (the v0.13.0 publish failed on that).
+      # So check a hatchling update with `twine check` before merging it.
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2

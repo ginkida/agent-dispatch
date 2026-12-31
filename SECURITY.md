@@ -43,6 +43,13 @@ mind, the security-relevant areas are:
   that agent — it can use any tool without confirmation. Only enable it for
   agents whose project directories you trust. Prefer `allowed_tools` /
   `disallowed_tools` for least privilege.
+- The MCP tools `add_agent` and `update_agent` cannot widen permissions (since
+  0.21.0, unless `mcp_can_raise_permissions` is set): text that a session has
+  read could talk it into the call. This is a guard rail, not a boundary. A
+  session that may run shell commands can run the CLI or edit `agents.yaml`,
+  subject to its own permission prompts. A session can also remove an agent and
+  add it again, which leaves it with the defaults from `settings`: put limits
+  that must always hold in `default_disallowed_tools`.
 - A dispatched agent running with broad permissions can, in principle, start
   its own `claude`/dispatch chain. Recursion depth (`AGENT_DISPATCH_DEPTH`,
   bounded by `max_dispatch_depth`) is **best-effort**: it crosses the process
@@ -77,6 +84,7 @@ mind, the security-relevant areas are:
 
 ## Reproducibility & CI
 
-Third-party GitHub Actions are pinned to commit SHAs; workflows run with
-least-privilege `permissions`. Releases publish to PyPI via OIDC Trusted
+Third-party GitHub Actions are pinned to commit SHAs, and the build tools to
+versions and hashes (`.github/release-tools/requirements.txt`); workflows run with
+least-privilege `permissions`. The job that can publish does not run the build. Releases publish to PyPI via OIDC Trusted
 Publishing (no long-lived tokens).

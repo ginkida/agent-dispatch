@@ -72,7 +72,7 @@ class TestErrorClassification:
     def test_permission_hint_contains_agent_name(self):
         hint = _permission_hint("myagent")
         assert "myagent" in hint
-        assert "bypassPermissions" in hint
+        assert "bypassPermissions" not in hint  # a model reads it: least privilege only
         assert "allowed-tools" in hint
 
     def test_classify_error_handles_none(self):
@@ -515,8 +515,7 @@ class TestDispatch:
         result = dispatch("test", "run command", self.agent, self.settings)
         assert not result.success
         assert result.error_type == "permission"
-        assert "Hint" in result.error
-        assert "bypassPermissions" in result.error
+        assert "agent-dispatch update test --allowed-tools" in result.error
 
     @patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude")
     @patch("agent_dispatch.runner._run_captured")
