@@ -53,10 +53,10 @@ mind, the security-relevant areas are:
   its own `disallowed_tools` does not inherit that list: repeat them there.
 - A dispatch runs the hooks in the settings of the agent's folder, whatever the
   agent's own limits are. So `add_agent` refuses a
-  folder with a `.claude` directory or `.mcp.json` unless you have trusted it, or
-  a folder above it, in Claude Code. For a git worktree it also looks at the main
-  checkout, whose local settings apply there, and that one needs your trust as
-  well. It looks only when the agent is added: files
+  folder with a `.claude` directory or `.mcp.json` unless you have trusted it in
+  Claude Code. Trust in a folder above it counts, but not for a git repository
+  inside that folder. For a git worktree it looks at the main checkout as well,
+  whose local settings apply there. It looks only when the agent is added: files
   that appear later run too. `agent-dispatch add` does not check, so look at the
   folder first.
 - A dispatched agent running with broad permissions can, in principle, start

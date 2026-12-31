@@ -421,13 +421,13 @@ Register a new project directory as an agent. Description is auto-generated from
 
 An agent added this way gets the permissions in `settings` at most. See [`update_agent`](#update_agent).
 
-A folder with a `.claude` directory or `.mcp.json`, there, above it or in the main checkout of its git worktree, is refused until you have trusted it in Claude Code: a dispatch runs its hooks whatever the agent's limits are. The answer lists the files in `untrusted` and has the `agent-dispatch add ...` command in `hint`. `mcp_can_raise_permissions: true` turns this check off too.
+A folder with a `.claude` directory or `.mcp.json`, there, above it or in the main checkout of its git worktree, is refused until you have trusted it in Claude Code (trust in a folder above counts too, but not for a git repository inside that folder): a dispatch runs its hooks whatever the agent's limits are. The answer lists the files in `untrusted` and has the `agent-dispatch add ...` command in `hint`. `mcp_can_raise_permissions: true` turns this check off too.
 
 ### `update_agent`
 
 Update an existing agent's configuration. Only non-empty fields are changed. Pass `"none"` to clear a field.
 
-**Permissions can be kept or narrowed here, not widened.** A change to `permission_mode`, `allowed_tools` or `disallowed_tools` that lets the agent do more is refused and nothing is saved. So is a change that cannot be compared for certain: an unset mode comes from Claude Code's own settings, and tool rules are compared by name, not by pattern. `plan` counts as wider than every mode but `bypassPermissions`, because a classifier can approve shell commands in it, and a deny rule with `!` as wider because it cancels the rules before it. The answer has the fields in `raised` and, in `hint`, the `agent-dispatch update ...` command for you to run in a terminal. To let sessions widen permissions as before 0.21.0, set `mcp_can_raise_permissions: true` under `settings` in `agents.yaml`.
+**Permissions can be kept or narrowed here, not widened.** A change to `permission_mode`, `allowed_tools` or `disallowed_tools` that lets the agent do more is refused and nothing is saved. So is a change that cannot be compared for certain: an unset mode comes from Claude Code's own settings, and tool rules are compared by name, not by pattern. Some changes that look narrower are not: in `plan` and `auto` mode a classifier can approve shell commands, `Edit(path)` covers more tools than `Edit`, and a deny rule with `!` cancels the rules before it. To narrow `Bash` to `Bash(git log:*)`, the agent needs a `permission_mode` other than those two. The answer has the fields in `raised` and, in `hint`, the `agent-dispatch update ...` command for you to run in a terminal. To let sessions widen permissions as before 0.21.0, set `mcp_can_raise_permissions: true` under `settings` in `agents.yaml`.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

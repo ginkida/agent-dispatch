@@ -224,18 +224,22 @@ def write_private(path: Path, text: str) -> None:
 
 
 _MAX_PROJECT_FILE_BYTES = 256 * 1024
+# Claude Code's own record of every project; a cut one would not parse.
+_MAX_TRUST_RECORD_BYTES = 64 * 1024 * 1024
+_MAX_GIT_PATH_CHARS = 1024
 _MAX_MCP_SERVERS = 50
 _MAX_NAME_CHARS = 100
 _MAX_DESCRIPTION_PART_CHARS = 500
 
 
-def read_project_file(path: Path, errors: str = "strict") -> str:
+def read_project_file(path: Path, errors: str = "strict", limit: int | None = None) -> str:
     """Head of a file that belongs to an agent's project, not to us.
 
     list_agents reads these for every agent on the event loop, so one project
     must not be able to stall or flood it: only a regular file (not a device or
-    a FIFO, also behind a symlink) and only the first 256 KB.
+    a FIFO, also behind a symlink) and only the first 256 KB, or *limit* bytes.
     """
+    limit = limit or _MAX_PROJECT_FILE_BYTES
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     # Checked on the bare descriptor: open() refuses a directory and leaves the
     # descriptor it was given open.
@@ -247,10 +251,10 @@ def read_project_file(path: Path, errors: str = "strict") -> str:
         os.close(fd)
         raise
     with file:
-        head = file.read(_MAX_PROJECT_FILE_BYTES + 1)
+        head = file.read(limit + 1)
     # The cut may fall inside a character: an incremental decoder drops only that.
     decoder = codecs.getincrementaldecoder("utf-8")(errors)
-    return decoder.decode(head[:_MAX_PROJECT_FILE_BYTES], len(head) <= _MAX_PROJECT_FILE_BYTES)
+    return decoder.decode(head[:limit], len(head) <= limit)
 
 
 def save_config(config: DispatchConfig, path: Path | None = None) -> None:
@@ -315,7 +319,8 @@ def untrusted_project_files(directory: Path) -> list[Path]:
 
     In a git worktree Claude Code runs the hooks in the main checkout's
     ``settings.local.json`` and keeps its trust under that folder, so the main
-    checkout is looked at in the same way.
+    checkout is looked at in the same way. A ``.git`` that git would not write is
+    listed too: Claude Code may follow it to another repository.
     """
     home = Path.home()
     own = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -324,31 +329,47 @@ def untrusted_project_files(directory: Path) -> list[Path]:
     try:
         if not record.exists():
             record = Path(own or home) / ".claude.json"
-        projects = json.loads(record.read_text(encoding="utf-8"))["projects"]
+        projects = json.loads(read_project_file(record, limit=_MAX_TRUST_RECORD_BYTES))["projects"]
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         logger.debug("No readable trust record at %s", record)
     trusted: dict[str, list[str]] = {}
     for key, project in projects.items() if isinstance(projects, dict) else ():
         if isinstance(project, dict) and project.get("hasTrustDialogAccepted") is True:
             trusted.setdefault(_any_spelling(key), []).append(key)
+    real_home = Path(os.path.realpath(home))
+
+    def is_trusted(folder: Path) -> bool:
+        # Forward slashes on Windows too: that is how Claude Code writes the key.
+        name = folder.as_posix()
+        keys = trusted.get(_any_spelling(name), ())
+        return any(key == name or _same_folder(folder, Path(key)) for key in keys)
 
     def look(start: Path) -> tuple[bool, list[Path]]:
         found: list[Path] = []
+        in_repository = False
         for folder in (start, *start.parents):
-            if _same_folder(folder, home.resolve()):
+            if _same_folder(folder, real_home):
                 break
-            # Forward slashes on Windows too: that is how Claude Code writes the key.
-            name = folder.as_posix()
-            for key in trusted.get(_any_spelling(name), ()):
-                if key == name or _same_folder(folder, Path(key)):
-                    return True, []
+            # Trust in a folder does not cover a repository inside it, such as a clone.
+            if not in_repository and is_trusted(folder):
+                return True, []
             found += [p for name in (".claude", ".mcp.json") if os.path.lexists(p := folder / name)]
+            in_repository = in_repository or os.path.lexists(folder / ".git")
         return False, found
 
     _, found = look(directory)
-    if main := _main_checkout(directory):
-        checkout, knows_it = main
-        main_trusted, in_main = look(checkout)
+    try:
+        worktree = _worktree(directory)
+    except (OSError, ValueError) as err:
+        logger.debug("Unusual .git for %s: %s", directory, err)
+        git = next(p for f in (directory, *directory.parents) if os.path.lexists(p := f / ".git"))
+        return [*found, git]
+    if worktree:
+        common, knows_it = worktree
+        if common.name == ".git":
+            main_trusted, in_main = look(common.parent)
+        else:  # a bare repository or a submodule: no main checkout, trust is kept here
+            main_trusted, in_main = is_trusted(common), []
         if main_trusted and knows_it:
             return []
         found += [path for path in in_main if path not in found]
@@ -367,12 +388,15 @@ def _same_folder(one: Path, other: Path) -> bool:
         return False
 
 
-def _main_checkout(directory: Path) -> tuple[Path, bool] | None:
-    """The main checkout if *directory* is in a git worktree, and if it knows it.
+def _worktree(directory: Path) -> tuple[Path, bool] | None:
+    """The git folder shared by the worktree *directory* is in, and if it knows it.
 
-    The worktree's ``.git`` is a file anyone can write, so on its own it only shows
-    where Claude Code may look. The repository names its worktrees in turn, and
-    without that its trust does not cover this one.
+    None outside a linked worktree. Raises OSError or ValueError for a ``.git`` that
+    git itself would not write: a stranger can make one that Claude Code follows to
+    a repository and this function does not, so the caller must not go by it.
+
+    The ``.git`` file is not proof either. The repository names its worktrees in
+    turn, and without that its trust does not cover this one.
     """
     for folder in (directory, *directory.parents):
         git = folder / ".git"
@@ -380,20 +404,53 @@ def _main_checkout(directory: Path) -> tuple[Path, bool] | None:
             break
     else:
         return None
-    try:
-        kind, _, target = read_project_file(git).partition(":")
-        if kind != "gitdir" or not target.strip():
-            return None
-        entry = (folder / target.strip()).resolve()
-        common = (entry / read_project_file(entry / "commondir").strip()).resolve()
-    except (OSError, ValueError, RuntimeError):  # a .git folder, a submodule, damaged
+    if git.is_dir():
+        if os.path.lexists(git / "commondir"):
+            raise ValueError("a worktree's git folder in place of its .git file")
         return None
+    if git.is_symlink():
+        raise ValueError(".git is a link")
+    text = read_project_file(git)
+    if not text.startswith("gitdir: "):
+        raise ValueError("not a gitdir file")
+    entry = _plain_path(folder, text.removeprefix("gitdir: "))
+    if not os.path.lexists(entry / "commondir"):
+        return None  # a submodule, or a git folder kept elsewhere
+    common = _plain_path(entry, read_project_file(entry / "commondir"))
+    if common.name != ".git" and common.name.casefold() == ".git":
+        raise ValueError("another spelling of .git")
     try:
-        back = (entry / read_project_file(entry / "gitdir").strip()).resolve()
-        knows_it = common in entry.parents and _same_folder(back, git)
-    except (OSError, ValueError, RuntimeError):
+        back = Path(entry, _one_line(read_project_file(entry / "gitdir")))
+        knows_it = (
+            entry.parent == common / "worktrees"
+            and back.name == ".git"
+            and _same_folder(back.parent, folder)
+        )
+    except (OSError, ValueError):
         knows_it = False
-    return common.parent, knows_it
+    return common, knows_it
+
+
+def _one_line(text: str) -> str:
+    line = text.removesuffix("\n")
+    # What one program trims and another does not would make two paths of one.
+    if not line or line != line.strip() or "\ufeff" in line or len(line) > _MAX_GIT_PATH_CHARS:
+        raise ValueError("not a plain path")
+    return line
+
+
+def _plain_path(base: Path, text: str) -> Path:
+    """The folder *text* names in *base*, if every way to read it gives the same one.
+
+    Claude Code takes ".." off the text; the system follows links first.
+    """
+    path = os.path.join(base, _one_line(text))
+    plain = os.path.normpath(path)
+    real = os.path.realpath(plain)
+    parent = os.path.join(os.path.realpath(os.path.dirname(plain)), os.path.basename(plain))
+    if not real == parent == os.path.realpath(path) or not os.path.isdir(real):
+        raise ValueError("not a plain path")
+    return Path(real)
 
 
 def _collect_mcp_servers(directory: Path) -> list[str]:

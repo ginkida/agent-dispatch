@@ -37,14 +37,25 @@ def check_permission_mode(mode: str | None) -> str | None:
 # Unset is the full range: no flag is passed, and Claude Code then takes the mode
 # from the user's or the project's own settings. An unknown mode is anything
 # short of a bypass. "plan" blocks file edits, but where auto mode is available a
-# classifier approves shell commands in it, which "default" denies under -p.
-_MODE_RANGE = {None: (0, 3), "plan": (0, 2), "default": (1, 1), "bypassPermissions": (3, 3)}
+# classifier approves shell commands in it, which "default" denies under -p. "auto"
+# has that classifier too, and holds back a bare "Bash" rule that the others apply.
+_MODE_RANGE = {
+    None: (0, 3),
+    "plan": (0, 2),
+    "auto": (0, 2),
+    "dontAsk": (0, 1),
+    "default": (1, 1),
+    "bypassPermissions": (3, 3),
+}
 _UNKNOWN_MODE_RANGE = (1, 2)
 
 # Tools whose name alone includes every rule "Name(...)". Not so for the rest:
 # "Edit(path)" also covers Write and NotebookEdit, "Read(path)" Grep and Glob, and
 # "WebFetch(domain:...)" the Artifact tool, while the bare name is that one tool.
 _NAME_INCLUDES_RULES = frozenset({"Agent", "Bash", "PowerShell", "Skill"})
+# The modes in which that is so for allowed tools. In "auto" and "plan" a bare "Bash"
+# leaves each command to the classifier, while "Bash(curl *)" skips it.
+_BARE_RULES_APPLY = frozenset({"default", "acceptEdits", "dontAsk", "bypassPermissions"})
 
 
 def raised_permissions(
@@ -88,7 +99,8 @@ def raised_permissions(
 
     old = tools(before.allowed_tools, settings.default_allowed_tools)
     new = tools(after.allowed_tools, settings.default_allowed_tools)
-    if not all(covered(tool, old) for tool in new):
+    bare_applies = new_mode in _BARE_RULES_APPLY
+    if not all(covered(tool, old) if bare_applies else tool in old for tool in new):
         raised["allowed_tools"] = {"from": old, "to": new}
 
     old = tools(before.disallowed_tools, settings.default_disallowed_tools)

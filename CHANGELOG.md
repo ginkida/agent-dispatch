@@ -14,20 +14,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `Edit` in place of `Edit(path)`, and the same for `Read` and `WebFetch`. With a
     path the rule covers other tools too, such as `Write`. This holds for
     `allowed_tools` as well: `Edit(path)` is not narrower than `Edit`.
+  - `Bash(curl *)` in place of an allowed `Bash`, unless the agent's mode is
+    `default`, `acceptEdits`, `dontAsk` or `bypassPermissions`. In auto and plan mode
+    a classifier reviews the commands of a bare `Bash`, but not those of such a rule.
   - `permission_mode: plan` for an agent in another mode or in none. Where auto mode
-    is available, a classifier can approve shell commands in plan mode. Only
+    is available, the classifier can approve shell commands in plan mode. Only
     `bypassPermissions` can still be changed to `plan`.
+  - `default` in place of `auto` or `dontAsk`.
 - `add_agent` checks the main checkout of a git worktree too: Claude Code runs the
-  hooks in its `.claude/settings.local.json`.
+  hooks in its `.claude/settings.local.json`. A `.git` file or link that git itself
+  would not write is refused.
+- In `add_agent`, trust in a folder no longer covers a git repository inside it, such
+  as a clone or a submodule. Claude Code asks about those separately.
 
 ### Fixed
 - `add_agent` accepts a trusted folder when it is a worktree of a trusted repository,
   or when its path is written in another letter case or Unicode form.
 - `add_agent` works when Claude Code's own folder cannot be read. That counts as no trust.
+- `update_agent` accepts `dontAsk` in place of `default` or `acceptEdits`.
 - The command in a refusal of `update_agent` has everything the call asked for. It
   left out the budget, timeout, model, description, labels and instructions.
 - That command names a relative `AGENT_DISPATCH_CONFIG` by its full path.
-- `" none "` with spaces clears a tool list in `update_agent`, as in the CLI.
+- `" none "` with spaces clears a field in `update_agent`, as in the CLI.
 
 ## [0.21.1] - 2027-01-01
 

@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -1997,7 +1998,7 @@ async def add_agent(
         max_budget_usd: Max cost in USD per dispatch. 0 or omitted inherits
             settings.default_max_budget_usd — that is "no limit" only when the
             setting is unset too.
-        permission_mode: Permission mode for the claude CLI (e.g. plan). Leave
+        permission_mode: Permission mode for the claude CLI. Leave
             empty for the settings default. Unless the settings allow it,
             anything wider than the defaults is refused here, in this field and
             the next two: the user grants it in a terminal.
@@ -2019,8 +2020,6 @@ async def add_agent(
         validate_agent_name(name)
     except ValueError as e:
         return _dumps({"error": str(e)})
-
-    from pathlib import Path
 
     try:
         # expanduser raises RuntimeError for an unresolvable "~unknown-user",
@@ -2269,8 +2268,9 @@ def _cli_options(agent: AgentConfig, fields: Iterable[str]) -> list[str]:
         if field == "max_budget_usd":
             text = str(value or 0)  # 0 clears it
         elif isinstance(value, list):
-            # "," is an empty list, "none" the default. For the labels these are one.
-            text = ",".join(value) or ","
+            # "," is an empty list and "none" the default, so a lone "none" needs a comma.
+            text = ",".join(value)
+            text += "," if text.lower() in ("", "none") else ""
         else:
             text = "none" if value in (None, "") else str(value)
         options.append(f"--{field.replace('_', '-')}={text}")
@@ -2281,7 +2281,7 @@ def _in_terminal(command: list[str]) -> str:
     # A terminal without the server's setting would change another config file,
     # and so would one in another folder if the path is relative.
     own = os.environ.get("AGENT_DISPATCH_CONFIG")
-    where = f"with AGENT_DISPATCH_CONFIG={os.path.abspath(own)} set, " if own else ""
+    where = f"with AGENT_DISPATCH_CONFIG={Path(own).absolute()} set, " if own else ""
     return f"{where}in a terminal: {shlex.join(command)}"
 
 
@@ -2346,7 +2346,7 @@ def _apply_agent_updates(
     if max_budget_usd:
         agent.max_budget_usd = None if max_budget_usd < 0 else max_budget_usd
         updated.append("max_budget_usd")
-    if model:
+    if model := model.strip():
         agent.model = None if model.lower() == "none" else model
         updated.append("model")
     if permission_mode:
@@ -2368,11 +2368,12 @@ def _apply_agent_updates(
             agent.disallowed_tools = _parse_csv(disallowed_tools)
         updated.append("disallowed_tools")
     if capabilities:
-        agent.capabilities = [] if capabilities.lower() == "none" else _parse_csv(capabilities)
+        cleared = capabilities.strip().lower() == "none"
+        agent.capabilities = [] if cleared else _parse_csv(capabilities)
         updated.append("capabilities")
     if risky_capabilities:
         agent.risky_capabilities = (
-            [] if risky_capabilities.lower() == "none" else _parse_csv(risky_capabilities)
+            [] if risky_capabilities.strip().lower() == "none" else _parse_csv(risky_capabilities)
         )
         updated.append("risky_capabilities")
     if instructions.strip():
