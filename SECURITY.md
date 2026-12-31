@@ -10,9 +10,8 @@ If you discover a security vulnerability, please report it via [GitHub Security 
 
 | Version | Supported |
 |---------|-----------|
-| 0.5.x   | Yes       |
-| 0.4.x   | Yes       |
-| ≤ 0.3.x | No        |
+| latest release | Yes |
+| anything older | No — upgrade first |
 
 ## Threat Model
 
@@ -23,9 +22,15 @@ server — this is a developer tool, not a multi-tenant service. With that in
 mind, the security-relevant areas are:
 
 ### Subprocess execution
-- Tasks/context strings are passed as **argument-list** elements to
-  `subprocess.run`/`Popen` (never `shell=True`), so there is no shell
-  injection.
+- Processes are started from an **argument list** (never `shell=True`), so
+  there is no shell injection.
+- The task, context, goal and group facts go to the agent through **stdin**,
+  never the command line: they cannot be parsed as a flag and do not show up in
+  the process list. Versions before 0.20.2 passed them as an argument, and a
+  task starting with `-` was read by the `claude` CLI as an option.
+- The dispatch protocol and an agent's `instructions` are still passed with
+  `--append-system-prompt`, so other users of the same machine can see them in
+  the process list. Keep secrets out of `instructions`.
 - **Argument injection is guarded.** Structured fields placed next to a CLI
   flag (`session_id` → `--resume`, `model` → `--model`, `permission_mode`,
   and tool names) are rejected if they start with `-`, which the `claude`

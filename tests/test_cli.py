@@ -1241,6 +1241,19 @@ class TestJobsCommands:
             assert data["result"]["result"] == "paid output"
             assert "cost_usd" not in data["result"]
 
+    @pytest.mark.parametrize("command", ["jobs", "job", "gc"])
+    def test_escape_sequences_of_an_agent_are_not_printed(self, jobs_env, command):
+        evil = "a\x1b]52;c;ZXZpbA==\x07\x1b[2Jb"
+        result = DispatchResult(agent="infra", success=True, result=f"{evil}\nline 2", hint=evil)
+        job = jobs_env.create_completed("infra", evil, result)
+        args = {"jobs": ["jobs"], "job": ["job", job.id], "gc": ["gc", "--all", "--dry-run"]}
+        out = CliRunner().invoke(cli, args[command], color=True)
+        assert out.exit_code == 0, out.output
+        assert "\x1b]" not in out.output and "\x07" not in out.output
+        assert "\x1b[2J" not in out.output
+        if command == "job":
+            assert "line 2" in out.output
+
     def test_jobs_json_empty(self, jobs_env):
         result = runner.invoke(cli, ["jobs", "--json"])
         assert result.exit_code == 0

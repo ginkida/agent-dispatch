@@ -29,6 +29,7 @@ from .config import (
     detect_dbs,
     detect_stacks,
     load_config,
+    read_project_file,
     save_config,
 )
 from .jobs import (
@@ -959,7 +960,7 @@ async def list_agents(ctx: Context | None = None) -> str:
 def _read_preview(path, max_lines: int, max_chars: int) -> tuple[str, bool]:
     """Read a small preview from a file. Returns (text, truncated)."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = read_project_file(path, errors="replace")
     except OSError:
         return "", False
     lines = text.splitlines()

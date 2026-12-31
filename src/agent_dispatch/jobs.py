@@ -17,7 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .config import ProcessLock
+from .config import ProcessLock, write_private
 from .models import DispatchResult
 
 logger = logging.getLogger(__name__)
@@ -169,8 +169,7 @@ class JobStore:
         # rename would publish interleaved, unparseable JSON.
         tmp = path.with_name(f"{job.id}.{uuid.uuid4().hex}.tmp")
         try:
-            tmp.write_text(job.model_dump_json(indent=2, exclude_none=True), encoding="utf-8")
-            _chmod_quiet(tmp, 0o600)  # owner-only before it becomes visible
+            write_private(tmp, job.model_dump_json(indent=2, exclude_none=True))
             os.replace(tmp, path)
         except OSError:
             # Don't leave a half-written temp file behind on a failed write.

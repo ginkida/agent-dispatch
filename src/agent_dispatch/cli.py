@@ -123,6 +123,18 @@ def _claude_supports_flag(claude_path: str, flag: str) -> bool | None:
     return flag in (proc.stdout or "") + (proc.stderr or "")
 
 
+def _plain(text: object) -> str:
+    """Text of an agent, a caller or a project, safe to print.
+
+    Escape sequences in it could rewrite the screen or, on some terminals, the
+    clipboard. Line breaks and tabs stay. Use inside ``click.style``, not around.
+    """
+    return "".join(
+        ch if ch in "\n\t" or (ch.isprintable() and not 0xD800 <= ord(ch) <= 0xDFFF) else " "
+        for ch in str(text).replace("\r\n", "\n")
+    )
+
+
 def _load_or_exit() -> DispatchConfig:
     """Load config, exiting with a friendly error on malformed YAML or schema."""
     try:
@@ -353,7 +365,7 @@ def list_agents() -> None:
         status = click.style(status_label, fg=status_color)
         click.echo(f"  {name} [{status}]")
         click.echo(f"    dir:  {agent.directory}")
-        click.echo(f"    desc: {agent.description}")
+        click.echo(f"    desc: {_plain(agent.description)}")
         extras: list[str] = []
         if agent.timeout != 300:
             extras.append(f"timeout={agent.timeout}s")
@@ -597,7 +609,7 @@ def test(name: str, task: str, stream: bool, timeout: int | None) -> None:
         from .runner import dispatch_stream
 
         def _on_progress(msg: str) -> None:
-            click.echo(click.style(f"  -> {msg}", fg="cyan"), err=True)
+            click.echo(click.style(f"  -> {_plain(msg)}", fg="cyan"), err=True)
 
         result = dispatch_stream(
             name,
@@ -612,10 +624,10 @@ def test(name: str, task: str, stream: bool, timeout: int | None) -> None:
         result = dispatch(name, task, agent, config.settings)
 
     if result.success:
-        click.echo(result.result)
+        click.echo(_plain(result.result))
         if result.hint:
             click.echo()
-            click.echo(click.style(f"Note: {result.hint}", fg="yellow"))
+            click.echo(click.style(f"Note: {_plain(result.hint)}", fg="yellow"))
         if result.cost_usd is not None:
             tail = f"\n--- Cost: ${result.cost_usd:.4f} | Turns: {result.num_turns}"
             if result.outcome:
@@ -623,7 +635,7 @@ def test(name: str, task: str, stream: bool, timeout: int | None) -> None:
                 tail += f" | Outcome: {click.style(result.outcome, fg=color)}"
             click.echo(tail)
     else:
-        click.echo(click.style(f"Error: {result.error}", fg="red"))
+        click.echo(click.style(f"Error: {_plain(result.error)}", fg="red"))
         if result.error_type == "permission":
             click.echo()
             click.echo(click.style("Diagnosis: permission error", fg="yellow"))
@@ -672,7 +684,7 @@ def describe(name: str) -> None:
 
     click.echo(f"{click.style(name, bold=True)} [{status}]")
     click.echo(f"  directory:        {agent.directory}")
-    click.echo(f"  description:      {agent.description}")
+    click.echo(f"  description:      {_plain(agent.description)}")
     click.echo(f"  timeout:          {agent.timeout}s")
     if agent.model:
         click.echo(f"  model:            {agent.model}")
@@ -1297,7 +1309,7 @@ def jobs_list(status: str | None, limit: int, agent: str | None, as_json: bool) 
         task = j.task[:60].replace("\n", " ")
         line = (
             f"{j.id}  {_styled_status(j.status):<18}  "
-            f"{click.style(j.agent, bold=True):<20}  {_age(j.created_at):>4}  {task}"
+            f"{click.style(j.agent, bold=True):<20}  {_age(j.created_at):>4}  {_plain(task)}"
         )
         click.echo(line)
 
@@ -1321,18 +1333,18 @@ def job_show(job_id: str, as_json: bool) -> None:
 
     click.echo(f"{click.style(job.id, bold=True)} [{_styled_status(job.status)}]")
     click.echo(f"  agent:      {job.agent}")
-    click.echo(f"  task:       {job.task[:200]}")
+    click.echo(f"  task:       {_plain(job.task[:200])}")
     click.echo(f"  created:    {_age(job.created_at)} ago")
     if job.started_at:
         click.echo(f"  started:    {_age(job.started_at)} ago")
     if job.completed_at:
         click.echo(f"  completed:  {_age(job.completed_at)} ago")
     if job.error:
-        click.echo(f"  error:      {click.style(job.error[:300], fg='red')}")
+        click.echo(f"  error:      {click.style(_plain(job.error[:300]), fg='red')}")
     if job.progress:
         click.echo("  progress:")
         for line in job.progress[-10:]:
-            click.echo(f"    {line}")
+            click.echo(f"    {_plain(line)}")
     if job.result is not None:
         click.echo(f"  success:    {job.result.success}")
         if job.result.cost_usd is not None:
@@ -1347,7 +1359,7 @@ def job_show(job_id: str, as_json: bool) -> None:
             truncated = len(job.result.result) > 2000
             click.echo("  result:")
             for line in preview.splitlines():
-                click.echo(f"    {line}")
+                click.echo(f"    {_plain(line)}")
             if truncated:
                 click.echo(
                     click.style(
@@ -1428,7 +1440,7 @@ def jobs_gc(days: int, purge_all: bool, dry_run: bool) -> None:
     if dry_run:
         for job in candidates:
             task = job.task[:60].replace("\n", " ")
-            click.echo(f"{job.id}  {job.status}  {job.agent}  {task}")
+            click.echo(f"{job.id}  {job.status}  {job.agent}  {_plain(task)}")
         click.echo(f"Would delete {len(candidates)} terminal job(s). No jobs deleted.")
         return
     if purge_all:

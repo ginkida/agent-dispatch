@@ -13,10 +13,12 @@ import select
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable
+from typing import IO
 
 from . import usage
 from .models import AgentConfig, DispatchResult, Settings
@@ -147,7 +149,10 @@ def _build_system_prompt(
     """
     parts: list[str] = []
     if settings.dispatch_protocol:
-        by = f' by "{caller}" (another agent)' if caller else " by another agent"
+        # One short line: this text has system-prompt authority, so a caller must
+        # not be able to add sections of its own to it.
+        name = usage.printable(caller or "").replace('"', "'")[:100]
+        by = f' by "{name}" (another agent)' if name else " by another agent"
         budget = _effective_budget(agent, settings)
         budget_note = f", spend cap ${budget:g}" if budget else ""
         bullets = [
@@ -204,8 +209,34 @@ def _encodable(value: object) -> object:
 
 
 def _loads(text: str) -> object:
-    """``json.loads`` for untrusted CLI/agent text; see :func:`_encodable`."""
-    return _encodable(json.loads(text))
+    """``json.loads`` for untrusted CLI/agent text; see :func:`_encodable`.
+
+    Absurd nesting raises RecursionError, which no handler of a parse failure
+    expects: it is reported as one, so the raw text is kept instead.
+    """
+    try:
+        return _encodable(json.loads(text))
+    except RecursionError:
+        raise json.JSONDecodeError("nested too deeply", "", 0) from None
+
+
+# pydantic refuses to serialize or re-read much deeper values, and with them the
+# whole paid result. No honest answer comes near this.
+_MAX_JSON_DEPTH = 64
+
+
+def _nested_deeper_than(value: object, limit: int) -> bool:
+    level = [value]
+    for _ in range(limit):
+        level = [
+            child
+            for item in level
+            if isinstance(item, (dict, list))
+            for child in (item.values() if isinstance(item, dict) else item)
+        ]
+        if not level:
+            return False
+    return any(isinstance(item, (dict, list)) for item in level)
 
 
 def _parse_structured_response(text: str) -> object | None:
@@ -229,9 +260,10 @@ def _parse_structured_response(text: str) -> object | None:
                 lines = lines[:-1]
             candidate = "\n".join(lines).strip()
     try:
-        return _loads(candidate)
+        value = _loads(candidate)
     except (json.JSONDecodeError, ValueError):
         return None
+    return None if _nested_deeper_than(value, _MAX_JSON_DEPTH) else value
 
 
 # Claude can report a usage limit for a model or for a time window.
@@ -1002,6 +1034,7 @@ def _close_quiet(stream: object) -> None:
 def _run_captured(
     cmd: list[str],
     *,
+    prompt: str,
     cwd: str,
     env: dict[str, str],
     timeout: float,
@@ -1014,19 +1047,20 @@ def _run_captured(
     never closes a pipe while its reader is alive. Binary read1 captures output
     immediately, including a flushed JSON result without a trailing newline.
     """
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        # Never inherit fd 0: in the MCP server it is the client's request
-        # channel. `claude -p` reads stdin at startup, so it took the next
-        # request — the caller then waited for an answer that could not come —
-        # and, having got input, hung itself waiting for EOF.
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    with _prompt_file(prompt) as prompt_file:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            # Never inherit fd 0: in the MCP server it is the client's request
+            # channel. `claude -p` reads stdin at startup, so it took the next
+            # request — the caller then waited for an answer that could not come —
+            # and, having got input, hung itself waiting for EOF.
+            stdin=prompt_file,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
     deadline = time.monotonic() + timeout
     stdout: list[bytes] = []
     stderr: list[bytes] = []
@@ -1201,15 +1235,37 @@ class ArgInjectionError(ValueError):
 def _reject_flaglike(label: str, value: str) -> None:
     """Reject a value that would be parsed as a CLI flag (option smuggling).
 
-    The dispatched task itself (the ``-p`` prompt) is exempt — it is intended
-    free-form content. This guard is only for *structured* fields that should
-    never look like flags: session_id, model, permission_mode, tool names.
+    For *structured* fields that should never look like flags: session_id,
+    model, permission_mode, tool names. The task is free-form and may start with
+    a dash, so it never goes on the command line at all (see _prompt_file).
     """
     if value.startswith("-"):
         raise ArgInjectionError(
             f"Refusing to dispatch: {label} {value!r} starts with '-' and "
             "would be interpreted as a command-line flag by the claude CLI."
         )
+
+
+def _prompt_file(prompt: str) -> IO[bytes]:
+    """The prompt as an open file for the child's stdin.
+
+    ``-p`` is a switch, not an option with a value: on the command line the
+    prompt is a positional argument, so a task starting with ``-`` was parsed as
+    a flag. ``--settings={...hooks...}`` as the whole task ran a shell command
+    whatever the agent's permissions, and a plain "- do this" failed. argv is
+    also visible to every user of the machine and limited in size.
+
+    A file rather than a pipe: nothing has to feed it while the output is read,
+    and the child gets EOF by itself. It is unlinked and owner-only.
+    """
+    file = tempfile.TemporaryFile()
+    try:
+        file.write(prompt.encode("utf-8", errors="replace"))
+        file.seek(0)
+    except BaseException:
+        file.close()
+        raise
+    return file
 
 
 def _startup_trim_flags(agent: AgentConfig) -> list[str]:
@@ -1241,7 +1297,6 @@ def _startup_trim_flags(agent: AgentConfig) -> list[str]:
 
 def _build_command(
     claude_path: str,
-    task: str,
     agent: AgentConfig,
     settings: Settings,
     session_id: str | None = None,
@@ -1249,7 +1304,7 @@ def _build_command(
     new_session_id: str | None = None,
     system_prompt: str | None = None,
 ) -> list[str]:
-    cmd = [claude_path, "-p", task, "--output-format", "json"]
+    cmd = [claude_path, "-p", "--output-format", "json"]  # the prompt goes to stdin
 
     if system_prompt:
         # Protocol + standing instructions (see _build_system_prompt). Passed
@@ -1405,7 +1460,6 @@ def dispatch(
     try:
         cmd = _build_command(
             claude_path,
-            full_task,
             agent,
             settings,
             session_id,
@@ -1435,6 +1489,7 @@ def dispatch(
         try:
             proc = _run_captured(
                 cmd,
+                prompt=full_task,
                 cwd=str(agent.directory),
                 timeout=timeout,
                 env=env,
@@ -1501,8 +1556,7 @@ def dispatch(
                 "claude CLI does not support --session-id; retrying without it "
                 "(timed-out dispatches will not be resumable — upgrade claude)"
             )
-            # From index 3 — cmd[2] is the prompt (see dispatch_stream).
-            idx = cmd.index("--session-id", 3)
+            idx = cmd.index("--session-id")
             del cmd[idx : idx + 2]
             new_session = None
             session_uuid = session_id
@@ -1666,7 +1720,6 @@ def dispatch_stream(
     try:
         cmd = _build_command(
             claude_path,
-            full_task,
             agent,
             settings,
             session_id,
@@ -1686,10 +1739,7 @@ def dispatch_stream(
     # Switch from json to stream-json. Current claude CLIs refuse
     # `--print --output-format stream-json` without --verbose (non-verbose
     # print mode only emits the final result, which defeats streaming).
-    # Search from index 3: cmd[2] is the caller-supplied prompt, and a task whose
-    # text is exactly "--output-format" would otherwise match it and rewrite the
-    # prompt instead of the flag.
-    fmt_idx = cmd.index("--output-format", 3)
+    fmt_idx = cmd.index("--output-format")
     cmd[fmt_idx + 1] = "stream-json"
     cmd.append("--verbose")
 
@@ -1699,22 +1749,23 @@ def dispatch_stream(
     logger.info("Dispatching (stream) to %s (timeout=%ds)", agent_name, timeout)
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(agent.directory),
-            stdin=subprocess.DEVNULL,  # the server's requests; see _run_captured
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",  # see dispatch(): strict decoding raises mid-stream
-            env=env,
-            # Own process group, so the timeout can take the whole tree down
-            # (see _kill_process_tree). Without it a backgrounded grandchild
-            # holds the inherited stdout pipe open and the read loop below
-            # outlives the deadline by the grandchild's entire lifetime.
-            start_new_session=True,
-        )
+        with _prompt_file(full_task) as prompt_file:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(agent.directory),
+                stdin=prompt_file,  # never the server's own; see _run_captured
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",  # see dispatch(): strict decoding raises mid-stream
+                env=env,
+                # Own process group, so the timeout can take the whole tree down
+                # (see _kill_process_tree). Without it a backgrounded grandchild
+                # holds the inherited stdout pipe open and the read loop below
+                # outlives the deadline by the grandchild's entire lifetime.
+                start_new_session=True,
+            )
     except FileNotFoundError as e:
         return DispatchResult(
             agent=agent_name,

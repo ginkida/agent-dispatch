@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import os
+import stat
 import threading
 import time
 import uuid
@@ -207,6 +208,42 @@ def _chmod_quiet(path: Path, mode: int) -> None:
         logger.debug("chmod %s to %o failed: %s", path, mode, e)
 
 
+def write_private(path: Path, text: str) -> None:
+    """Create *path* (it must not exist) readable by its owner from the start.
+
+    ``write_text`` + chmod leaves the content readable for a moment under the
+    usual umask, and the directory does not always hide it: a symlinked
+    agents.yaml has its temp file next to the link's target.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(fd, "w", encoding="utf-8") as file:
+        file.write(text)
+
+
+_MAX_PROJECT_FILE_BYTES = 256 * 1024
+_MAX_MCP_SERVERS = 50
+_MAX_NAME_CHARS = 100
+_MAX_DESCRIPTION_PART_CHARS = 500
+
+
+def read_project_file(path: Path, errors: str = "strict") -> str:
+    """Head of a file that belongs to an agent's project, not to us.
+
+    list_agents reads these for every agent on the event loop, so one project
+    must not be able to stall or flood it: only a regular file (not a device or
+    a FIFO, also behind a symlink) and only the first 256 KB.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with open(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Not a regular file: {path}")
+        head = file.read(_MAX_PROJECT_FILE_BYTES + 1)
+    if len(head) > _MAX_PROJECT_FILE_BYTES:
+        # The cut may fall inside a character.
+        return head[:_MAX_PROJECT_FILE_BYTES].decode("utf-8", errors="ignore")
+    return head.decode("utf-8", errors=errors)
+
+
 def save_config(config: DispatchConfig, path: Path | None = None) -> None:
     """Save config to YAML file (owner-only perms — it records project paths)."""
     p = path or config_path()
@@ -247,8 +284,7 @@ def save_config(config: DispatchConfig, path: Path | None = None) -> None:
     # (CLI vs MCP server) can never publish an interleaved file.
     tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(rendered, encoding="utf-8")
-        _chmod_quiet(tmp, 0o600)  # owner-only before it becomes visible
+        write_private(tmp, rendered)
         os.replace(tmp, p)
     except OSError:
         try:
@@ -267,16 +303,17 @@ def _collect_mcp_servers(directory: Path) -> list[str]:
     ):
         if path.exists():
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(read_project_file(path))
                 if not isinstance(data, dict):
                     raise ValueError("top-level JSON value is not an object")
                 configured = data.get("mcpServers", {})
                 if not isinstance(configured, dict):
                     raise ValueError("mcpServers is not an object")
-                servers.extend(str(name) for name in configured)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                servers.extend(str(name)[:_MAX_NAME_CHARS] for name in configured)
+            # RecursionError: deeply nested JSON. It is none of the others.
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
                 logger.debug("Failed to parse MCP config: %s", path)
-    return list(dict.fromkeys(servers))  # deduplicate, preserve order
+    return list(dict.fromkeys(servers))[:_MAX_MCP_SERVERS]  # deduplicate, preserve order
 
 
 # Public alias — callers outside config.py should use this name.
@@ -324,6 +361,8 @@ def auto_describe(directory: Path) -> str:
     Produces a string like:
       MCP server for cross-project agent delegation | MCP: portainer, postgres | Python, Docker
     """
+    from .usage import printable
+
     parts: list[str] = []
 
     # CLAUDE.md — first meaningful lines (up to 2 sentences)
@@ -331,7 +370,7 @@ def auto_describe(directory: Path) -> str:
     if claude_md.exists():
         sentences: list[str] = []
         try:
-            lines = claude_md.read_text(encoding="utf-8").strip().splitlines()[:40]
+            lines = read_project_file(claude_md).strip().splitlines()[:40]
         except (OSError, UnicodeDecodeError):
             logger.debug("Failed to read CLAUDE.md: %s", claude_md)
             lines = []
@@ -349,7 +388,7 @@ def auto_describe(directory: Path) -> str:
         readme = directory / "README.md"
         if readme.exists():
             try:
-                lines = readme.read_text(encoding="utf-8").strip().splitlines()[:20]
+                lines = read_project_file(readme).strip().splitlines()[:20]
             except (OSError, UnicodeDecodeError):
                 logger.debug("Failed to read README.md: %s", readme)
                 lines = []
@@ -369,7 +408,7 @@ def auto_describe(directory: Path) -> str:
     pyproject = directory / "pyproject.toml"
     if pyproject.exists():
         try:
-            lines = pyproject.read_text(encoding="utf-8").splitlines()
+            lines = read_project_file(pyproject).splitlines()
         except (OSError, UnicodeDecodeError):
             logger.debug("Failed to read pyproject.toml: %s", pyproject)
             lines = []
@@ -387,18 +426,22 @@ def auto_describe(directory: Path) -> str:
     pkg_json = directory / "package.json"
     if pkg_json.exists():
         try:
-            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+            pkg = json.loads(read_project_file(pkg_json))
             if isinstance(pkg, dict):
                 desc = pkg.get("description")
                 if isinstance(desc, str) and desc.strip():
                     parts.append(desc)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             logger.debug("Failed to parse package.json: %s", pkg_json)
+
+    # Text of the project's own files so far: it goes to a terminal, into
+    # agents.yaml and into every list_agents answer.
+    parts = [p for part in parts if (p := printable(part)[:_MAX_DESCRIPTION_PART_CHARS])]
 
     # MCP servers — critical for understanding what tools this agent has
     servers = _collect_mcp_servers(directory)
     if servers:
-        parts.append(f"MCP: {', '.join(servers)}")
+        parts.append(f"MCP: {printable(', '.join(servers))}")
 
     # Stack indicators (Python/Node/Rust/Go/Docker)
     stacks = detect_stacks(directory)

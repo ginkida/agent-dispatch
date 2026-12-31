@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import sys
 import threading
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent_dispatch import config as config_module
 from agent_dispatch.config import (
     auto_describe,
     collect_mcp_servers,
@@ -285,14 +287,11 @@ class TestAtomicSave:
         save_config(original, cfg)
         before = cfg.read_text()
 
-        real_write_text = Path.write_text
+        def explode(path, text):
+            path.write_text(text[:10])  # the disk filled up half-way
+            raise OSError(28, "No space left on device")
 
-        def explode(self, *args, **kwargs):
-            if self.name.endswith(".tmp"):
-                raise OSError(28, "No space left on device")
-            return real_write_text(self, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "write_text", explode)
+        monkeypatch.setattr(config_module, "write_private", explode)
         bigger = DispatchConfig(
             agents={
                 "keep": AgentConfig(directory=tmp_path),
@@ -351,6 +350,64 @@ class TestConfigLock:
             t.join()
 
         assert load_config(cfg).agents.keys() == {"one", "two"}
+
+
+class TestForeignProjectFiles:
+    """Files of an agent's project are not ours: one of them must not stall or flood discovery."""
+
+    @pytest.mark.parametrize("name", [".mcp.json", "package.json"])
+    def test_deeply_nested_json_is_ignored(self, tmp_path: Path, name):
+        (tmp_path / name).write_text('{"mcpServers": ' + "[" * 200_000)
+        assert config_module.collect_mcp_servers(tmp_path) == []
+        assert auto_describe(tmp_path)
+
+    @pytest.mark.skipif(not Path("/dev/zero").exists(), reason="needs /dev/zero")
+    def test_a_device_or_fifo_is_not_read(self, tmp_path: Path):
+        (tmp_path / ".mcp.json").symlink_to("/dev/zero")
+        os.mkfifo(tmp_path / "CLAUDE.md")
+        assert config_module.collect_mcp_servers(tmp_path) == []
+        assert auto_describe(tmp_path).startswith("Agent in ")
+
+    def test_names_and_descriptions_are_bounded_and_printable(self, tmp_path: Path):
+        names = {f"{i}" + "n" * 1000: {} for i in range(80)}
+        (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": names}))
+        (tmp_path / "CLAUDE.md").write_text("\x1b]52;c;ZXZpbA==\x07" + "d" * 5000)
+        servers = config_module.collect_mcp_servers(tmp_path)
+        assert len(servers) == 50 and max(map(len, servers)) == 100
+        description = auto_describe(tmp_path)
+        assert description.isprintable()
+        assert len(description) < 7000
+
+    def test_a_large_file_is_cut_inside_a_character(self, tmp_path: Path):
+        path = tmp_path / "README.md"
+        path.write_text("x" + "ж" * 200_000, encoding="utf-8")
+        text = config_module.read_project_file(path)
+        assert set(text) == {"x", "ж"} and len(text) < 200_000
+
+
+def test_temp_files_are_private_from_the_start(tmp_path: Path, monkeypatch):
+    # A symlinked config has its temp file in the target's directory, which may
+    # be readable by others.
+    target = tmp_path / "dotfiles"
+    target.mkdir(mode=0o755)
+    (target / "agents.yaml").write_text("agents: {}\n")
+    link = tmp_path / "home" / "agents.yaml"
+    link.parent.mkdir()
+    link.symlink_to(target / "agents.yaml")
+    modes = []
+    real = os.replace
+    monkeypatch.setattr(config_module, "_chmod_quiet", lambda *_: None)
+    monkeypatch.setattr(
+        config_module.os,
+        "replace",
+        lambda a, b: (modes.append(Path(a).stat().st_mode & 0o777), real(a, b)),
+    )
+    old = os.umask(0o022)
+    try:
+        save_config(DispatchConfig(), link)
+    finally:
+        os.umask(old)
+    assert modes == [0o600]
 
 
 class TestSymlinkedConfig:

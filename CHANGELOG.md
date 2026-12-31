@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- The task text could be read by the `claude` CLI as a command-line option. `-p`
+  takes no value, so a task that started with `-` and came without `caller`,
+  `goal` or `context` was an option: a crafted one ran a shell command whatever
+  the agent's `permission_mode` and tool lists. The prompt now goes to the
+  agent's stdin. It no longer appears in the process list either.
+- `caller` is reduced to one short line in the system prompt, so it cannot add
+  sections such as "Standing instructions".
+- CLI commands no longer print escape sequences that come from agents, callers
+  or project files.
+- `agents.yaml` and job files are created readable by their owner only, instead
+  of being restricted a moment later.
+
+### Fixed
+- A task that starts with a dash, such as a Markdown list, failed with "unknown
+  option".
+- One project's `.mcp.json` could break or stall `list_agents` for every agent:
+  deeply nested JSON raised, a device file was read forever, and a huge server
+  name was returned whole. Project files are now read up to 256 KB.
+- An absurdly nested JSON answer lost the paid result. The raw text is kept and
+  `parsed_result` stays empty.
+
 ## [0.20.1] - 2026-12-31
 
 About 1% of real calls never got an answer: a starting agent took them from the
