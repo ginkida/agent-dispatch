@@ -54,7 +54,9 @@ mind, the security-relevant areas are:
 - A dispatch runs the hooks in the settings of the agent's folder, whatever the
   agent's own limits are. So `add_agent` refuses a
   folder with a `.claude` directory or `.mcp.json` unless you have trusted it, or
-  a folder above it, in Claude Code. It looks only when the agent is added: files
+  a folder above it, in Claude Code. For a git worktree it also looks at the main
+  checkout, whose local settings apply there, and that one needs your trust as
+  well. It looks only when the agent is added: files
   that appear later run too. `agent-dispatch add` does not check, so look at the
   folder first.
 - A dispatched agent running with broad permissions can, in principle, start

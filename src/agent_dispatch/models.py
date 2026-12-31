@@ -36,9 +36,15 @@ def check_permission_mode(mode: str | None) -> str | None:
 # How much a mode lets an agent do unasked, as the least and the most it may be.
 # Unset is the full range: no flag is passed, and Claude Code then takes the mode
 # from the user's or the project's own settings. An unknown mode is anything
-# short of a bypass.
-_MODE_RANGE = {None: (0, 3), "plan": (0, 0), "default": (1, 1), "bypassPermissions": (3, 3)}
+# short of a bypass. "plan" blocks file edits, but where auto mode is available a
+# classifier approves shell commands in it, which "default" denies under -p.
+_MODE_RANGE = {None: (0, 3), "plan": (0, 2), "default": (1, 1), "bypassPermissions": (3, 3)}
 _UNKNOWN_MODE_RANGE = (1, 2)
+
+# Tools whose name alone includes every rule "Name(...)". Not so for the rest:
+# "Edit(path)" also covers Write and NotebookEdit, "Read(path)" Grep and Glob, and
+# "WebFetch(domain:...)" the Artifact tool, while the bare name is that one tool.
+_NAME_INCLUDES_RULES = frozenset({"Agent", "Bash", "PowerShell", "Skill"})
 
 
 def raised_permissions(
@@ -60,8 +66,18 @@ def raised_permissions(
     def covered(tool: str, by: list[str]) -> bool:
         # "Bash" includes "Bash(git log:*)". It must be one rule and nothing else:
         # the CLI splits a value at spaces, so "Read(x) Bash" grants Bash as well.
-        rule = re.fullmatch(r"([\w-]+)\([^()\r\n]*\)", tool)
-        return tool in by or (rule is not None and rule[1] in by)
+        rule = re.fullmatch(r"(\w+)\([^()\r\n]*\)", tool)
+        return tool in by or (
+            rule is not None and rule[1] in _NAME_INCLUDES_RULES and rule[1] in by
+        )
+
+    def denied_still(old: list[str], new: list[str]) -> bool:
+        # "Read(!x)" takes x out of the deny rules before it. So with a "!" the
+        # order counts, and only rules without one may follow the old list.
+        if any("!" in tool for tool in new):
+            added = new[len(old) :]
+            return new[: len(old)] == old and not any("!" in tool for tool in added)
+        return all(covered(tool, new) for tool in old)
 
     raised: dict[str, dict[str, object]] = {}
     old_mode, new_mode = mode(before), mode(after)
@@ -77,7 +93,7 @@ def raised_permissions(
 
     old = tools(before.disallowed_tools, settings.default_disallowed_tools)
     new = tools(after.disallowed_tools, settings.default_disallowed_tools)
-    if not all(covered(tool, new) for tool in old):
+    if not denied_still(old, new):
         raised["disallowed_tools"] = {"from": old, "to": new}
     return raised
 

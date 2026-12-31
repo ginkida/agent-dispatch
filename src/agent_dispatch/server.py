@@ -12,7 +12,7 @@ import shlex
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from typing import Any
 
@@ -2244,14 +2244,9 @@ def _refuse_raise(
     raised = raised_permissions(before, after, config.settings)
     if not raised:
         return None
-    # Every permission field of the request, not only the raised ones: a limit
-    # asked for in the same call must not get lost on the way to the terminal.
-    command = ["agent-dispatch", "update", name]
-    for field in [f for f in _PERMISSION_FIELDS if f in asked]:
-        value = getattr(after, field)
-        # The CLI reads "none" as "use the default" and "," as an empty list.
-        text = (",".join(value) or ",") if isinstance(value, list) else (value or "none")
-        command += ["--" + field.replace("_", "-"), text]
+    # Everything in the request, not only the raised fields: a limit asked for in
+    # the same call must not get lost on the way to the terminal.
+    command = ["agent-dispatch", "update", name, *_cli_options(after, asked)]
     # Only the raised ones here: until the user agrees, the limits must hold.
     first = f"Repeat add_agent without {', '.join(raised)}. " if new else ""
     ask = f"{first}If the user agrees, they run this {_in_terminal(command)}"
@@ -2266,10 +2261,27 @@ def _refuse_raise(
     )
 
 
+def _cli_options(agent: AgentConfig, fields: Iterable[str]) -> list[str]:
+    """The `add` / `update` options that set *fields* to what they are in *agent*."""
+    options = []
+    for field in fields:
+        value = getattr(agent, field)
+        if field == "max_budget_usd":
+            text = str(value or 0)  # 0 clears it
+        elif isinstance(value, list):
+            # "," is an empty list, "none" the default. For the labels these are one.
+            text = ",".join(value) or ","
+        else:
+            text = "none" if value in (None, "") else str(value)
+        options.append(f"--{field.replace('_', '-')}={text}")
+    return options
+
+
 def _in_terminal(command: list[str]) -> str:
-    # A terminal without the server's setting would change another config file.
+    # A terminal without the server's setting would change another config file,
+    # and so would one in another folder if the path is relative.
     own = os.environ.get("AGENT_DISPATCH_CONFIG")
-    where = f"with AGENT_DISPATCH_CONFIG={own} set, " if own else ""
+    where = f"with AGENT_DISPATCH_CONFIG={os.path.abspath(own)} set, " if own else ""
     return f"{where}in a terminal: {shlex.join(command)}"
 
 
@@ -2283,22 +2295,12 @@ def _refuse_untrusted(
         return None
     raised = raised_permissions(bare, agent, config.settings)
     # The whole request: a limit or a standing order must not get lost.
-    options = {
-        "description": agent.description,
-        "timeout": agent.timeout,
-        "max-budget-usd": agent.max_budget_usd,
-        "permission-mode": agent.permission_mode,
-        "allowed-tools": agent.allowed_tools,
-        "disallowed-tools": agent.disallowed_tools,
-        "capabilities": agent.capabilities or None,
-        "risky-capabilities": agent.risky_capabilities or None,
-        "instructions": agent.instructions or None,
-    }
-    command = ["agent-dispatch", "add", name, str(agent.directory)]
-    for option, value in options.items():
-        if value is not None:
-            text = (",".join(value) or ",") if isinstance(value, list) else str(value)
-            command.append(f"--{option}={text}")
+    fields = ["description", "timeout"]
+    fields += [f for f in ("max_budget_usd", *_PERMISSION_FIELDS) if getattr(agent, f) is not None]
+    fields += [
+        f for f in ("capabilities", "risky_capabilities", "instructions") if getattr(agent, f)
+    ]
+    command = ["agent-dispatch", "add", name, str(agent.directory), *_cli_options(agent, fields)]
     refusal: dict = {
         "error": f"Not added: the user has not trusted {agent.directory} in Claude Code, "
         "and a dispatch would run the hooks set there.",
@@ -2354,13 +2356,13 @@ def _apply_agent_updates(
             warnings.append(warning)
         updated.append("permission_mode")
     if allowed_tools:
-        if allowed_tools.lower() == "none":
+        if allowed_tools.strip().lower() == "none":
             agent.allowed_tools = None
         else:
             agent.allowed_tools = [t.strip() for t in allowed_tools.split(",") if t.strip()]
         updated.append("allowed_tools")
     if disallowed_tools:
-        if disallowed_tools.lower() == "none":
+        if disallowed_tools.strip().lower() == "none":
             agent.disallowed_tools = None
         else:
             agent.disallowed_tools = _parse_csv(disallowed_tools)

@@ -10,6 +10,7 @@ import os
 import stat
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -311,28 +312,88 @@ def untrusted_project_files(directory: Path) -> list[Path]:
     The folders above count here as well, since Claude Code reads configuration
     from them, except the user's own ``~/.claude``. A record that cannot be read
     is no trust.
+
+    In a git worktree Claude Code runs the hooks in the main checkout's
+    ``settings.local.json`` and keeps its trust under that folder, so the main
+    checkout is looked at in the same way.
     """
     home = Path.home()
     own = os.environ.get("CLAUDE_CONFIG_DIR")
     record = Path(own or home / ".claude") / ".config.json"  # older; wins if it is there
-    if not record.exists():
-        record = Path(own or home) / ".claude.json"
     projects: object = None
     try:
+        if not record.exists():
+            record = Path(own or home) / ".claude.json"
         projects = json.loads(record.read_text(encoding="utf-8"))["projects"]
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         logger.debug("No readable trust record at %s", record)
-
-    found: list[Path] = []
-    for folder in (directory, *directory.parents):
-        if folder == home.resolve():
-            break
-        # Forward slashes on Windows too: that is how Claude Code writes the key.
-        project = projects.get(folder.as_posix()) if isinstance(projects, dict) else None
+    trusted: dict[str, list[str]] = {}
+    for key, project in projects.items() if isinstance(projects, dict) else ():
         if isinstance(project, dict) and project.get("hasTrustDialogAccepted") is True:
+            trusted.setdefault(_any_spelling(key), []).append(key)
+
+    def look(start: Path) -> tuple[bool, list[Path]]:
+        found: list[Path] = []
+        for folder in (start, *start.parents):
+            if _same_folder(folder, home.resolve()):
+                break
+            # Forward slashes on Windows too: that is how Claude Code writes the key.
+            name = folder.as_posix()
+            for key in trusted.get(_any_spelling(name), ()):
+                if key == name or _same_folder(folder, Path(key)):
+                    return True, []
+            found += [p for name in (".claude", ".mcp.json") if os.path.lexists(p := folder / name)]
+        return False, found
+
+    _, found = look(directory)
+    if main := _main_checkout(directory):
+        checkout, knows_it = main
+        main_trusted, in_main = look(checkout)
+        if main_trusted and knows_it:
             return []
-        found += [p for name in (".claude", ".mcp.json") if os.path.lexists(p := folder / name)]
+        found += [path for path in in_main if path not in found]
     return found
+
+
+def _any_spelling(path: str) -> str:
+    """One key for the ways to write *path*: macOS ignores case and Unicode form."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _same_folder(one: Path, other: Path) -> bool:
+    try:
+        return one == other or os.path.samefile(one, other)
+    except (OSError, ValueError):
+        return False
+
+
+def _main_checkout(directory: Path) -> tuple[Path, bool] | None:
+    """The main checkout if *directory* is in a git worktree, and if it knows it.
+
+    The worktree's ``.git`` is a file anyone can write, so on its own it only shows
+    where Claude Code may look. The repository names its worktrees in turn, and
+    without that its trust does not cover this one.
+    """
+    for folder in (directory, *directory.parents):
+        git = folder / ".git"
+        if os.path.lexists(git):
+            break
+    else:
+        return None
+    try:
+        kind, _, target = read_project_file(git).partition(":")
+        if kind != "gitdir" or not target.strip():
+            return None
+        entry = (folder / target.strip()).resolve()
+        common = (entry / read_project_file(entry / "commondir").strip()).resolve()
+    except (OSError, ValueError, RuntimeError):  # a .git folder, a submodule, damaged
+        return None
+    try:
+        back = (entry / read_project_file(entry / "gitdir").strip()).resolve()
+        knows_it = common in entry.parents and _same_folder(back, git)
+    except (OSError, ValueError, RuntimeError):
+        knows_it = False
+    return common.parent, knows_it
 
 
 def _collect_mcp_servers(directory: Path) -> list[str]:

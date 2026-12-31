@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `update_agent` and `add_agent` took these for a narrower limit, and refuse them now:
+  - a deny rule with `!`, such as `Read(!.env)`, which cancels the deny rules
+    before it. Rules without `!` can still be added after the existing list.
+  - `Edit` in place of `Edit(path)`, and the same for `Read` and `WebFetch`. With a
+    path the rule covers other tools too, such as `Write`. This holds for
+    `allowed_tools` as well: `Edit(path)` is not narrower than `Edit`.
+  - `permission_mode: plan` for an agent in another mode or in none. Where auto mode
+    is available, a classifier can approve shell commands in plan mode. Only
+    `bypassPermissions` can still be changed to `plan`.
+- `add_agent` checks the main checkout of a git worktree too: Claude Code runs the
+  hooks in its `.claude/settings.local.json`.
+
+### Fixed
+- `add_agent` accepts a trusted folder when it is a worktree of a trusted repository,
+  or when its path is written in another letter case or Unicode form.
+- `add_agent` works when Claude Code's own folder cannot be read. That counts as no trust.
+- The command in a refusal of `update_agent` has everything the call asked for. It
+  left out the budget, timeout, model, description, labels and instructions.
+- That command names a relative `AGENT_DISPATCH_CONFIG` by its full path.
+- `" none "` with spaces clears a tool list in `update_agent`, as in the CLI.
+
 ## [0.21.1] - 2027-01-01
 
 ### Security

@@ -5010,6 +5010,10 @@ class TestSyncSessionReservation:
 
             run.release.set()
             await _saved_jobs(1)
+            # The worker saves the result first and gives up the session after that.
+            deadline = time.monotonic() + 5
+            while server._sync_sessions and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
             data = json.loads(await server.dispatch_session("infra", "three", session_id="s1"))
         assert data["success"] is True
         assert not server._sync_sessions
