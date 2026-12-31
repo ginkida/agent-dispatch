@@ -1241,6 +1241,22 @@ class TestJobsCommands:
             assert data["result"]["result"] == "paid output"
             assert "cost_usd" not in data["result"]
 
+    def test_escape_sequences_in_the_config_are_not_printed(self, tmp_config):
+        evil = "a\x1b]52;c;ZXZpbA==\x07\x9b2J\u202eb \U0001f469\u200d\U0001f4bb"
+        fields = ("description", "model", "permission_mode", "instructions")
+        lists = ("capabilities", "risky_capabilities", "allowed_tools", "disallowed_tools")
+        agent = {"directory": "/tmp", **dict.fromkeys(fields, evil)}
+        agent |= {key: [evil] for key in lists}
+        member = {"agent": "a", "use_for": evil}
+        group = {"description": evil, "shared_context": evil, "members": [member]}
+        tmp_config.write_text(yaml.safe_dump({"agents": {"a": agent}, "groups": {"g": group}}))
+        for args in (["list"], ["describe", "a"], ["group", "list"], ["group", "inspect", "g"]):
+            out = CliRunner().invoke(cli, args, color=True)
+            assert out.exit_code == 0, out.output
+            assert not {"\x07", "\x9b", "\u202e"} & set(out.output), args
+            assert "\x1b]" not in out.output, args
+            assert "\U0001f469\u200d\U0001f4bb" in out.output, args
+
     @pytest.mark.parametrize("command", ["jobs", "job", "gc"])
     def test_escape_sequences_of_an_agent_are_not_printed(self, jobs_env, command):
         evil = "a\x1b]52;c;ZXZpbA==\x07\x1b[2Jb"

@@ -34,6 +34,7 @@ import logging
 import math
 import os
 import time
+import unicodedata
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -411,6 +412,19 @@ def _stats(entries: list[dict]) -> dict:
     return summary
 
 
+# Overrides and isolates: they reorder the text around them on screen.
+_BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def is_unsafe(ch: str) -> bool:
+    """True for a character that can act on the terminal or break the encoding.
+
+    Not ``str.isprintable``: that also refuses the joiners inside emoji and
+    Persian words, and any character newer than the interpreter's own tables.
+    """
+    return unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") or ch in _BIDI_CONTROLS
+
+
 def printable(text: str) -> str:
     """Free-form agent text made safe for one terminal line.
 
@@ -418,9 +432,7 @@ def printable(text: str) -> str:
     lone surrogates (which would make the whole record unencodable) become
     spaces; whitespace runs collapse to one space.
     """
-    cleaned = "".join(
-        ch if ch.isprintable() and not 0xD800 <= ord(ch) <= 0xDFFF else " " for ch in text
-    )
+    cleaned = "".join(" " if is_unsafe(ch) else ch for ch in text)
     return " ".join(cleaned.split())
 
 

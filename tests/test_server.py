@@ -5506,3 +5506,8 @@ class TestPlainTextResults:
         assert [t.name for t in tools if t.outputSchema is not None] == []
         assert response.structuredContent is None
         assert isinstance(json.loads(response.content[0].text), dict)
+
+
+@pytest.mark.parametrize("text", ["{", '[{"task": ' + "[" * 200_000, "[" + "9" * 5000])
+async def test_parallel_answers_unreadable_json_with_an_error(text):
+    assert "Invalid JSON" in json.loads(await server.dispatch_parallel(text))["error"]

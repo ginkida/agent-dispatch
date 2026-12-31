@@ -129,8 +129,10 @@ def _plain(text: object) -> str:
     Escape sequences in it could rewrite the screen or, on some terminals, the
     clipboard. Line breaks and tabs stay. Use inside ``click.style``, not around.
     """
+    from .usage import is_unsafe
+
     return "".join(
-        ch if ch in "\n\t" or (ch.isprintable() and not 0xD800 <= ord(ch) <= 0xDFFF) else " "
+        " " if ch not in "\n\t" and is_unsafe(ch) else ch
         for ch in str(text).replace("\r\n", "\n")
     )
 
@@ -300,7 +302,7 @@ def add(
 
     if description is None:
         description = auto_describe(dir_path)
-        click.echo(f"Auto-generated description: {description}")
+        click.echo(f"Auto-generated description: {_plain(description)}")
 
     # Load + mutate + save under the lock — the MCP server rewrites the same
     # file, and an unlocked read-modify-write silently drops one of two
@@ -364,7 +366,7 @@ def list_agents() -> None:
             status_color = "red"
         status = click.style(status_label, fg=status_color)
         click.echo(f"  {name} [{status}]")
-        click.echo(f"    dir:  {agent.directory}")
+        click.echo(f"    dir:  {_plain(agent.directory)}")
         click.echo(f"    desc: {_plain(agent.description)}")
         extras: list[str] = []
         if agent.timeout != 300:
@@ -374,19 +376,19 @@ def list_agents() -> None:
         if agent.max_budget_usd:
             extras.append(f"budget=${agent.max_budget_usd}")
         if extras:
-            click.echo(f"    config: {', '.join(extras)}")
+            click.echo(f"    config: {_plain(', '.join(extras))}")
         if agent.permission_mode:
-            click.echo(f"    permission_mode: {agent.permission_mode}")
+            click.echo(f"    permission_mode: {_plain(agent.permission_mode)}")
         if agent.allowed_tools is not None:
             rendered = ", ".join(agent.allowed_tools) if agent.allowed_tools else "(none)"
-            click.echo(f"    allowed_tools: {rendered}")
+            click.echo(f"    allowed_tools: {_plain(rendered)}")
         if agent.disallowed_tools is not None:
             rendered = ", ".join(agent.disallowed_tools) if agent.disallowed_tools else "(none)"
-            click.echo(f"    disallowed_tools: {rendered}")
+            click.echo(f"    disallowed_tools: {_plain(rendered)}")
         if agent.capabilities:
-            click.echo(f"    capabilities: {', '.join(agent.capabilities)}")
+            click.echo(f"    capabilities: {_plain(', '.join(agent.capabilities))}")
         if agent.risky_capabilities:
-            click.echo(f"    risky_capabilities: {', '.join(agent.risky_capabilities)}")
+            click.echo(f"    risky_capabilities: {_plain(', '.join(agent.risky_capabilities))}")
         click.echo()
 
 
@@ -601,8 +603,8 @@ def test(name: str, task: str, stream: bool, timeout: int | None) -> None:
     agent = config.agents[name]
     if timeout is not None and timeout > 0:
         agent = agent.model_copy(update={"timeout": timeout})
-    click.echo(f"Dispatching to '{name}' ({agent.directory})...")
-    click.echo(f"Task: {task}")
+    click.echo(f"Dispatching to '{name}' ({_plain(agent.directory)})...")
+    click.echo(f"Task: {_plain(task)}")
     click.echo("---")
 
     if stream:
@@ -680,24 +682,24 @@ def describe(name: str) -> None:
             return click.style("(inherit defaults)", fg="cyan")
         if not tools:
             return click.style("(none — explicit override)", fg="yellow")
-        return ", ".join(tools)
+        return _plain(", ".join(tools))
 
     click.echo(f"{click.style(name, bold=True)} [{status}]")
-    click.echo(f"  directory:        {agent.directory}")
+    click.echo(f"  directory:        {_plain(agent.directory)}")
     click.echo(f"  description:      {_plain(agent.description)}")
     click.echo(f"  timeout:          {agent.timeout}s")
     if agent.model:
-        click.echo(f"  model:            {agent.model}")
+        click.echo(f"  model:            {_plain(agent.model)}")
     if agent.max_budget_usd is not None:
         click.echo(f"  max_budget_usd:   ${agent.max_budget_usd}")
     if agent.permission_mode:
-        click.echo(f"  permission_mode:  {agent.permission_mode}")
+        click.echo(f"  permission_mode:  {_plain(agent.permission_mode)}")
     if agent.capabilities:
-        click.echo(f"  capabilities:     {', '.join(agent.capabilities)}")
+        click.echo(f"  capabilities:     {_plain(', '.join(agent.capabilities))}")
     if agent.risky_capabilities:
-        click.echo(f"  risky_caps:       {', '.join(agent.risky_capabilities)}")
+        click.echo(f"  risky_caps:       {_plain(', '.join(agent.risky_capabilities))}")
     if agent.instructions:
-        first, *rest = agent.instructions.splitlines()
+        first, *rest = _plain(agent.instructions).splitlines()
         click.echo(f"  instructions:     {first}")
         for line in rest:
             click.echo(f"                    {line}")
@@ -802,7 +804,7 @@ def group_list() -> None:
     for name, grp in config.groups.items():
         click.echo(f"  {click.style(name, bold=True)} ({len(grp.members)} member(s))")
         if grp.description:
-            click.echo(f"    desc: {grp.description}")
+            click.echo(f"    desc: {_plain(grp.description)}")
         unknown_members = set(config.unknown_group_members(grp))
         rendered: list[str] = []
         for m in grp.members:
@@ -828,16 +830,16 @@ def group_inspect(name: str) -> None:
     grp = config.groups[name]
     click.echo(click.style(name, bold=True))
     if grp.description:
-        click.echo(f"  description:    {grp.description}")
+        click.echo(f"  description:    {_plain(grp.description)}")
     if grp.shared_context:
         click.echo("  shared_context:")
-        for line in grp.shared_context.splitlines():
+        for line in _plain(grp.shared_context).splitlines():
             click.echo(f"    {line}")
     click.echo(f"  members ({len(grp.members)}):")
     unknown_members = set(config.unknown_group_members(grp))
     for m in grp.members:
         marker = click.style(" (unknown)", fg="red") if m.agent in unknown_members else ""
-        hint = f" — {m.use_for}" if m.use_for else ""
+        hint = f" — {_plain(m.use_for)}" if m.use_for else ""
         click.echo(f"    - {m.agent}{marker}{hint}")
     if not grp.members:
         click.echo(
@@ -1460,7 +1462,7 @@ def _fmt_seconds(ms: float) -> str:
 
 
 def _fmt_counts(counts: dict[str, int]) -> str:
-    return ", ".join(f"{k} {v}" for k, v in counts.items())
+    return _plain(", ".join(f"{k} {v}" for k, v in counts.items()))
 
 
 def _fmt_token_count(count: int) -> str:
@@ -1576,7 +1578,7 @@ def usage_stats(days: int, agent: str | None, by: str, as_json: bool) -> None:
         if st.get("models"):
             model = max(st["models"], key=st["models"].get)
             more = f" +{len(st['models']) - 1} more" if len(st["models"]) > 1 else ""
-            click.echo(f"      model:      {model}{more}")
+            click.echo(f"      model:      {_plain(model)}{more}")
         detail = []
         if st.get("outcomes"):
             detail.append(_fmt_counts(st["outcomes"]))

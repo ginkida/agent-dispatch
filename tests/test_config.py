@@ -368,6 +368,25 @@ class TestForeignProjectFiles:
         assert config_module.collect_mcp_servers(tmp_path) == []
         assert auto_describe(tmp_path).startswith("Agent in ")
 
+    @pytest.mark.skipif(not Path("/dev/fd").exists(), reason="needs /dev/fd")
+    def test_a_directory_in_place_of_a_file_leaks_nothing(self, tmp_path: Path):
+        for name in (".mcp.json", "CLAUDE.md", "README.md", "pyproject.toml", "package.json"):
+            (tmp_path / name).mkdir()
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(20):
+            auto_describe(tmp_path)
+        assert len(os.listdir("/dev/fd")) == before
+
+    def test_a_large_malformed_file_is_still_malformed(self, tmp_path: Path):
+        data = b'{"mcpServers": {"ab\xffcd": {}}}'
+        (tmp_path / ".mcp.json").write_bytes(data + b" " * 300_000)
+        assert config_module.collect_mcp_servers(tmp_path) == []
+
+    def test_joined_characters_survive_in_a_description(self, tmp_path: Path):
+        text = "\U0001f469\u200d\U0001f4bb \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+        (tmp_path / "CLAUDE.md").write_text(text, encoding="utf-8")
+        assert text in auto_describe(tmp_path)
+
     def test_names_and_descriptions_are_bounded_and_printable(self, tmp_path: Path):
         names = {f"{i}" + "n" * 1000: {} for i in range(80)}
         (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": names}))
@@ -385,6 +404,17 @@ class TestForeignProjectFiles:
         assert set(text) == {"x", "ж"} and len(text) < 200_000
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX perms only")
+def test_an_odd_umask_does_not_lock_the_owner_out(tmp_path: Path):
+    old = os.umask(0o477)
+    try:
+        save_config(DispatchConfig(), tmp_path / "agents.yaml")
+    finally:
+        os.umask(old)
+    assert (tmp_path / "agents.yaml").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX perms only")
 def test_temp_files_are_private_from_the_start(tmp_path: Path, monkeypatch):
     # A symlinked config has its temp file in the target's directory, which may
     # be readable by others.

@@ -1429,7 +1429,7 @@ async def dispatch_parallel(
     """
     try:
         items = json.loads(dispatches)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:
         return _dumps({"error": f"Invalid JSON in dispatches: {e}"})
 
     if not isinstance(items, list) or not items:

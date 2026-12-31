@@ -22,12 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A task that starts with a dash, such as a Markdown list, failed with "unknown
-  option".
+  option". In a terminal, put `--` before such a task:
+  `agent-dispatch test <agent> -- "- first item"`.
 - One project's `.mcp.json` could break or stall `list_agents` for every agent:
   deeply nested JSON raised, a device file was read forever, and a huge server
   name was returned whole. Project files are now read up to 256 KB.
 - An absurdly nested JSON answer lost the paid result. The raw text is kept and
-  `parsed_result` stays empty.
+  `parsed_result` stays empty when it is nested deeper than 64 levels.
 
 ## [0.20.1] - 2026-12-31
 

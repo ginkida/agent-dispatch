@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,8 @@ def _isolated_local_state(tmp_path: Path, monkeypatch):
     # this a test's output would depend on how many real MCP servers happen to
     # be running on the developer's machine.
     monkeypatch.setenv("AGENT_DISPATCH_SERVERS_DIR", str(tmp_path / "servers"))
+    # Every dispatch writes its prompt to a temporary file.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     # The profile memo is a module-level global keyed by the journal's
     # fingerprint; clearing it keeps one test's timings out of the next.
     usage._profile_memo = None

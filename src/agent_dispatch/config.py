@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import json
 import logging
@@ -217,6 +218,7 @@ def write_private(path: Path, text: str) -> None:
     """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with open(fd, "w", encoding="utf-8") as file:
+        _chmod_quiet(path, 0o600)  # an odd umask may have taken the owner's own access
         file.write(text)
 
 
@@ -234,14 +236,20 @@ def read_project_file(path: Path, errors: str = "strict") -> str:
     a FIFO, also behind a symlink) and only the first 256 KB.
     """
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    with open(fd, "rb") as file:
+    # Checked on the bare descriptor: open() refuses a directory and leaves the
+    # descriptor it was given open.
+    try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"Not a regular file: {path}")
+        file = open(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with file:
         head = file.read(_MAX_PROJECT_FILE_BYTES + 1)
-    if len(head) > _MAX_PROJECT_FILE_BYTES:
-        # The cut may fall inside a character.
-        return head[:_MAX_PROJECT_FILE_BYTES].decode("utf-8", errors="ignore")
-    return head.decode("utf-8", errors=errors)
+    # The cut may fall inside a character: an incremental decoder drops only that.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors)
+    return decoder.decode(head[:_MAX_PROJECT_FILE_BYTES], len(head) <= _MAX_PROJECT_FILE_BYTES)
 
 
 def save_config(config: DispatchConfig, path: Path | None = None) -> None:

@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -2470,6 +2471,95 @@ class TestDispatchPayloadRobustness:
         assert result.success
 
 
+@pytest.mark.parametrize("run", [dispatch, dispatch_stream], ids=["ordinary", "stream"])
+class TestPromptDelivery:
+    """Every process of a dispatch gets the whole prompt, and only a real refusal fails."""
+
+    ECHO = (
+        "import json, sys\n"
+        "if {reject} and '--session-id' in sys.argv:\n"
+        "    sys.exit(\"error: unknown option '--session-id'\")\n"
+        "print(json.dumps({{'type': 'result', 'is_error': False,"
+        " 'result': sys.stdin.buffer.read().decode()}}))\n"
+    )
+
+    def _run(self, tmp_path: Path, run, reject=False, **kw):
+        cli = TestStreamPipeHandling._fake_cli(tmp_path, self.ECHO.format(reject=reject))
+        agent = AgentConfig(directory=tmp_path, timeout=10)
+        with patch("agent_dispatch.runner.shutil.which", return_value=str(cli)):
+            return run("test", "- задача", agent, Settings(dispatch_protocol=False), **kw)
+
+    def test_the_old_cli_retry_sends_it_again(self, tmp_path: Path, run):
+        result = self._run(tmp_path, run, reject=True, context="факты")
+        assert result.success, result.error
+        assert "факты" in result.result and result.result.endswith("- задача")
+
+    def test_a_resumed_session_gets_it(self, tmp_path: Path, run):
+        assert self._run(tmp_path, run, session_id="s1").result == "- задача"
+
+    def test_a_vanished_temp_directory_is_not_fatal(self, tmp_path: Path, run, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("AGENT_DISPATCH_CONFIG", str(home / "agents.yaml"))
+        assert self._run(tmp_path, run).result == "- задача"
+        assert list(home.iterdir()) == []
+
+    @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+    def test_no_temp_file_is_not_blamed_on_the_agent(self, tmp_path: Path, run, error):
+        with patch("agent_dispatch.runner.tempfile.TemporaryFile", side_effect=error(2, "no")):
+            result = self._run(tmp_path, run)
+        assert result.error_type == "cli_error"
+        assert "temporary file" in result.error
+        assert "bypassPermissions" not in result.error
+
+    def test_a_failing_close_does_not_abandon_the_child(self, tmp_path: Path, run, monkeypatch):
+        real = runner_module._prompt_file
+
+        class BadClose:
+            def __init__(self, prompt):
+                self._file = real(prompt)
+                self.fileno = self._file.fileno
+
+            def close(self):
+                self._file.close()
+                raise OSError("close failed")
+
+        monkeypatch.setattr(runner_module, "_prompt_file", BadClose)
+        assert self._run(tmp_path, run).result == "- задача"
+
+
+@pytest.mark.parametrize("run", [dispatch, dispatch_stream], ids=["ordinary", "stream"])
+class TestOddEnvelope:
+    """What sits next to the answer in the CLI's result must not cost the answer."""
+
+    def _run(self, tmp_path: Path, run, denials: str, before: str = ""):
+        line = (
+            '{"type": "result", "is_error": false, "result": "PAID", "total_cost_usd": 0.5,'
+            ' "session_id": "real", "permission_denials": %s}'
+        )
+        body = f"{before}\nprint({line!r} % ({denials}))\n"
+        cli = TestStreamPipeHandling._fake_cli(tmp_path, body)
+        agent = AgentConfig(directory=tmp_path, timeout=10)
+        with patch("agent_dispatch.runner.shutil.which", return_value=str(cli)):
+            return run("test", "t", agent, Settings())
+
+    def test_deep_tool_input(self, tmp_path: Path, run):
+        deep = """'[{"tool_name": "Bash", "tool_input": ' + '[' * 600 + ']' * 600 + '}]'"""
+        result = self._run(tmp_path, run, deep)
+        assert (result.result, result.cost_usd, result.session_id) == ("PAID", 0.5, "real")
+        assert result.denied_tools == ["Bash"]
+
+    def test_unreadable_nesting_is_not_a_success(self, tmp_path: Path, run):
+        result = self._run(tmp_path, run, "'[' * 200000 + ']' * 200000")
+        assert not result.success
+
+    def test_huge_integer(self, tmp_path: Path, run):
+        huge = """'[{"tool_name": "Bash", "tool_input": ' + '9' * 5000 + '}]'"""
+        result = self._run(tmp_path, run, huge)
+        assert (result.result, result.denied_tools) == ("PAID", ["Bash"])
+
+
 class TestAbsurdlyNestedJson:
     """RecursionError is not a ValueError: it used to escape and lose a paid answer."""
 
@@ -3322,15 +3412,13 @@ class TestUsageLimitClassification:
     @pytest.mark.parametrize("streaming", [False, True])
     @patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude")
     def test_an_argument_popen_rejects_is_a_result_not_an_exception(self, _which, streaming):
-        # Popen raises ValueError (not OSError) for an embedded NUL, which a
-        # task, a context or a group's shared_context can all carry.
+        # Popen raises ValueError (not OSError) for an embedded NUL, which an
+        # agent's instructions can carry into the system prompt.
         boom = ValueError("embedded null byte")
-        if streaming:
-            with patch("agent_dispatch.runner.subprocess.Popen", side_effect=boom):
-                result = dispatch_stream("infra", "a\x00b", self.agent, self.settings)
-        else:
-            with patch("agent_dispatch.runner._run_captured", side_effect=boom):
-                result = dispatch("infra", "a\x00b", self.agent, self.settings)
+        agent = self.agent.model_copy(update={"instructions": "a\x00b"})
+        run = dispatch_stream if streaming else dispatch
+        with patch("agent_dispatch.runner.subprocess.Popen", side_effect=boom):
+            result = run("infra", "task", agent, self.settings)
         assert not result.success
         assert result.error_type == "cli_error"
         assert "embedded null byte" in result.error

@@ -21,6 +21,7 @@ from collections.abc import Callable
 from typing import IO
 
 from . import usage
+from .config import config_path
 from .models import AgentConfig, DispatchResult, Settings
 
 logger = logging.getLogger(__name__)
@@ -183,7 +184,12 @@ def _build_system_prompt(
     return "\n\n".join(parts) if parts else None
 
 
-def _encodable(value: object) -> object:
+# What is kept of a parsed value. The CLI's own envelope carries tool input, so
+# absurd nesting there must cost that field, not the paid answer next to it.
+_MAX_KEPT_DEPTH = 100
+
+
+def _encodable(value: object, room: int = _MAX_KEPT_DEPTH) -> object:
     """Replace lone surrogates in every string of a parsed JSON value.
 
     ``json.loads`` turns a ``\\udXXX`` escape without its pair into a str that
@@ -201,11 +207,25 @@ def _encodable(value: object) -> object:
             # Via UTF-16: each lone surrogate becomes exactly one U+FFFD.
             return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return value
+    if isinstance(value, (list, dict)) and not room:
+        return None
     if isinstance(value, list):
-        return [_encodable(item) for item in value]
+        return [_encodable(item, room - 1) for item in value]
     if isinstance(value, dict):
-        return {_encodable(k): _encodable(v) for k, v in value.items()}
+        return {_encodable(k): _encodable(v, room - 1) for k, v in value.items()}
     return value
+
+
+class _TooDeepError(json.JSONDecodeError):
+    """JSON that Python cannot read at all because of its nesting."""
+
+
+def _parse_int(digits: str) -> int | str:
+    """An integer, or its digits when it is over Python's conversion limit."""
+    try:
+        return int(digits)
+    except ValueError:
+        return digits
 
 
 def _loads(text: str) -> object:
@@ -215,9 +235,9 @@ def _loads(text: str) -> object:
     expects: it is reported as one, so the raw text is kept instead.
     """
     try:
-        return _encodable(json.loads(text))
+        return _encodable(json.loads(text, parse_int=_parse_int))
     except RecursionError:
-        raise json.JSONDecodeError("nested too deeply", "", 0) from None
+        raise _TooDeepError("nested too deeply", "", 0) from None
 
 
 # pydantic refuses to serialize or re-read much deeper values, and with them the
@@ -1047,7 +1067,8 @@ def _run_captured(
     never closes a pipe while its reader is alive. Binary read1 captures output
     immediately, including a flushed JSON result without a trailing newline.
     """
-    with _prompt_file(prompt) as prompt_file:
+    prompt_file = _prompt_file(prompt)
+    try:
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -1061,6 +1082,9 @@ def _run_captured(
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+    finally:
+        # Quietly: an error here would abandon a child that is already running.
+        _close_quiet(prompt_file)
     deadline = time.monotonic() + timeout
     stdout: list[bytes] = []
     stderr: list[bytes] = []
@@ -1258,14 +1282,26 @@ def _prompt_file(prompt: str) -> IO[bytes]:
     A file rather than a pipe: nothing has to feed it while the output is read,
     and the child gets EOF by itself. It is unlinked and owner-only.
     """
-    file = tempfile.TemporaryFile()
-    try:
-        file.write(prompt.encode("utf-8", errors="replace"))
-        file.seek(0)
-    except BaseException:
-        file.close()
-        raise
-    return file
+    data = prompt.encode("utf-8", errors="replace")
+    problem: OSError | None = None
+    # The usual directory can vanish under a server that runs for days, and
+    # tempfile remembers it for the life of the process: ours is the second try.
+    for directory in (None, config_path().parent):
+        try:
+            file = tempfile.TemporaryFile(dir=directory)
+        except OSError as e:
+            problem = e
+            continue
+        try:
+            file.write(data)
+            file.seek(0)
+            return file
+        except OSError as e:
+            problem = e
+            _close_quiet(file)
+    # A plain OSError on purpose: a missing or read-only temp directory is
+    # neither "agent not found" nor a permission the agent lacks.
+    raise OSError(f"no temporary file for the prompt: {problem}")
 
 
 def _startup_trim_flags(agent: AgentConfig) -> list[str]:
@@ -1532,8 +1568,8 @@ def dispatch(
                 error_type="permission",
             )
         except (OSError, ValueError) as e:
-            # ValueError: Popen rejects an argument with an embedded NUL (a
-            # task, context or group shared_context can carry one). It is not
+            # ValueError: Popen rejects an argument with an embedded NUL (an
+            # agent's instructions can carry one). It is not
             # an OSError, so it used to leave the runner as a raised exception.
             return DispatchResult(
                 agent=agent_name,
@@ -1583,12 +1619,13 @@ def dispatch(
             # Every field access below assumes a mapping — fall through to the
             # plain-text tier instead of raising out of the runner.
             raise json.JSONDecodeError("payload is not an object", proc.stdout, 0)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as e:
         # Fallback: treat stdout as plain text
         text = proc.stdout.strip()
         # rc=0 with no output at all is a swallowed failure, not an empty
         # answer — reporting success would also cache "" for the whole TTL.
-        success = proc.returncode == 0 and bool(text)
+        # Unreadable JSON is not a text answer either.
+        success = proc.returncode == 0 and bool(text) and not isinstance(e, _TooDeepError)
         if success:
             text, outcome = _split_outcome(text)
             parsed = _parse_structured_response(text) if response_format == "json" else None
@@ -1749,7 +1786,8 @@ def dispatch_stream(
     logger.info("Dispatching (stream) to %s (timeout=%ds)", agent_name, timeout)
 
     try:
-        with _prompt_file(full_task) as prompt_file:
+        prompt_file = _prompt_file(full_task)
+        try:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(agent.directory),
@@ -1766,6 +1804,8 @@ def dispatch_stream(
                 # outlives the deadline by the grandchild's entire lifetime.
                 start_new_session=True,
             )
+        finally:
+            _close_quiet(prompt_file)
     except FileNotFoundError as e:
         return DispatchResult(
             agent=agent_name,
