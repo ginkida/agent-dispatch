@@ -334,13 +334,7 @@ def _cache_config_key(config: DispatchConfig, agent: str) -> str:
     Capture once before awaiting work and reuse for both lookup and insertion.
     """
     return config.agents[agent].model_dump_json() + config.settings.model_dump_json(
-        exclude={
-            "cache",
-            "max_concurrency",
-            "job_retention_days",
-            "usage_log",
-            "mcp_can_raise_permissions",
-        },
+        exclude={"cache", "max_concurrency", "job_retention_days", "usage_log"},
     )
 
 
@@ -2038,6 +2032,7 @@ async def add_agent(
         return err
     if err := _validate_budget(max_budget_usd):
         return err
+    permission_mode = permission_mode.strip()
 
     desc = description or auto_describe(dir_path)
     parsed_allowed = _parse_csv(allowed_tools) if allowed_tools else None
@@ -2068,7 +2063,8 @@ async def add_agent(
             risky_capabilities=parsed_risky_capabilities,
             instructions=instructions.strip(),
         )
-        if err := _refuse_raise(name, AgentConfig(directory=dir_path), added, config, new=True):
+        asked = [f for f in _PERMISSION_FIELDS if getattr(added, f) is not None]
+        if err := _refuse_raise(name, AgentConfig(directory=dir_path), added, config, asked, True):
             return err
         config.agents[name] = added
         save_config(config)
@@ -2172,6 +2168,7 @@ async def update_agent(
         return err
     if err := _validate_budget(max_budget_usd, allow_clear=True):
         return err
+    permission_mode = permission_mode.strip()
 
     with config_lock():
         config = _get_config()
@@ -2203,7 +2200,7 @@ async def update_agent(
 
         if not updated:
             return _dumps({"error": "Nothing to update. Pass at least one non-empty field."})
-        if err := _refuse_raise(name, before, agent, config):
+        if err := _refuse_raise(name, before, agent, config, updated):
             return err
 
         config.agents[name] = agent
@@ -2218,8 +2215,16 @@ async def update_agent(
     return _dumps({"updated": name, "fields": updated}, indent=2)
 
 
+_PERMISSION_FIELDS = ("permission_mode", "allowed_tools", "disallowed_tools")
+
+
 def _refuse_raise(
-    name: str, before: AgentConfig, after: AgentConfig, config: DispatchConfig, new: bool = False
+    name: str,
+    before: AgentConfig,
+    after: AgentConfig,
+    config: DispatchConfig,
+    asked: list[str],
+    new: bool = False,
 ) -> str | None:
     """Error JSON when a tool call would widen an agent's permissions, else None.
 
@@ -2234,18 +2239,14 @@ def _refuse_raise(
         return None
     # Every permission field of the request, not only the raised ones: a limit
     # asked for in the same call must not get lost on the way to the terminal.
-    fields = [
-        field
-        for field in ("permission_mode", "allowed_tools", "disallowed_tools")
-        if getattr(after, field) != getattr(before, field)
-    ]
     command = ["agent-dispatch", "update", name]
-    for field in fields:
+    for field in [f for f in _PERMISSION_FIELDS if f in asked]:
         value = getattr(after, field)
         # The CLI reads "none" as "use the default" and "," as an empty list.
         text = (",".join(value) or ",") if isinstance(value, list) else (value or "none")
         command += ["--" + field.replace("_", "-"), text]
-    first = f"Add the agent without {', '.join(fields)}. " if new else ""
+    # Only the raised ones here: until the user agrees, the limits must hold.
+    first = f"Repeat add_agent without {', '.join(raised)}. " if new else ""
     ask = f"{first}If the user agrees, they run this in a terminal: {shlex.join(command)}"
     return _dumps(
         {

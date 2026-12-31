@@ -80,6 +80,25 @@ class TestErrorClassification:
         assert "--allowed-tools 'WebFetch,x; touch /tmp/y'" in hint
         assert "Bash" not in hint and "bypassPermissions" not in hint
 
+    @pytest.mark.parametrize("name", ["unknown", "m" * 100])
+    def test_permission_hint_has_no_command_for_a_name_it_does_not_know(self, name):
+        assert "--allowed-tools" not in _permission_hint("infra", [name])
+        assert "--allowed-tools Read " in _permission_hint("infra", [name, "Read"])
+
+    @pytest.mark.parametrize("run", [dispatch, dispatch_stream], ids=["ordinary", "stream"])
+    def test_a_failed_run_names_the_tools_it_was_denied(self, tmp_path: Path, run):
+        event = {
+            "type": "result",
+            "is_error": True,
+            "result": "could not finish",
+            "permission_denials": [{"tool_name": "WebFetch"}],
+        }
+        cli = TestStreamPipeHandling._fake_cli(tmp_path, f"print({json.dumps(event)!r})\n")
+        with patch("agent_dispatch.runner.shutil.which", return_value=str(cli)):
+            result = run("infra", "t", AgentConfig(directory=tmp_path, timeout=10), Settings())
+        assert result.error_type == "permission"
+        assert "--allowed-tools WebFetch " in result.error
+
     def test_classify_error_handles_none(self):
         """A1: don't crash on None input."""
         assert _classify_error(None) == "cli_error"

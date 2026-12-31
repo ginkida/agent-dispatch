@@ -439,11 +439,18 @@ def _extract_denied_tools(data: dict) -> list[str] | None:
 def _denial_hint(agent_name: str, denied_tools: list[str]) -> str:
     """Advisory hint for a dispatch that succeeded but had tools denied."""
     tools = ", ".join(denied_tools)
+    # Only names known in full: see _extract_denied_tools for the other two.
+    exact = [t for t in denied_tools if t != "unknown" and len(t) < _MAX_TOOL_NAME_CHARS]
+    if not exact:
+        return (
+            f"{len(denied_tools)} tool call(s) were denied by permissions: {tools}. "
+            "The result may be incomplete — the agent could not use these tools."
+        )
     return (
         f"{len(denied_tools)} tool call(s) were denied by permissions: {tools}. "
         "The result may be incomplete — the agent could not use these tools. "
         "The user can grant access in a terminal: agent-dispatch update "
-        f"{agent_name} --allowed-tools {shlex.quote(','.join(denied_tools))} "
+        f"{agent_name} --allowed-tools {shlex.quote(','.join(exact))} "
         "(the list replaces the current one, so add the tools it already has). "
         "That does not help with a tool on the agent's disallowed list: it wins."
     )

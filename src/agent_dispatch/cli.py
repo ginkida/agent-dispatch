@@ -1342,7 +1342,9 @@ def job_show(job_id: str, as_json: bool) -> None:
     if job.completed_at:
         click.echo(f"  completed:  {_age(job.completed_at)} ago")
     if job.error:
-        click.echo(f"  error:      {click.style(_plain(job.error[:300]), fg='red')}")
+        # The hint, with a command to copy, is at the end: never cut it silently.
+        cut = " … (cut; see --json)" if len(job.error) > 2000 else ""
+        click.echo(f"  error:      {click.style(_plain(job.error[:2000]) + cut, fg='red')}")
     if job.progress:
         click.echo("  progress:")
         for line in job.progress[-10:]:

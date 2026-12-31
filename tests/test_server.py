@@ -5683,11 +5683,35 @@ class TestPermissionsAreNotRaisedOverMcp:
             assert agent.disallowed_tools == expected
             path.write_text(path.read_text().replace("bypassPermissions", "plan"))
 
-    async def test_the_setting_is_not_part_of_the_cache_key(self, tmp_path):
+    async def test_the_setting_is_part_of_the_cache_key(self, tmp_path):
+        # An agent can call update_agent itself: its answer depends on the setting.
         config = _make_config(tmp_path)
         key = server._cache_config_key(config, "infra")
         config.settings.mcp_can_raise_permissions = True
-        assert server._cache_config_key(config, "infra") == key
+        assert server._cache_config_key(config, "infra") != key
+
+    async def test_adding_first_keeps_the_limits(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch, {"default_allowed_tools": ["Write"]})
+        out = json.loads(
+            await server.add_agent(
+                "new", str(tmp_path), permission_mode="default", disallowed_tools="Write"
+            )
+        )
+        assert out["hint"].startswith("Repeat add_agent without permission_mode. ")
+        assert "--permission-mode default --disallowed-tools Write" in out["hint"]
+
+    async def test_the_command_repeats_an_unchanged_limit(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch, permission_mode="default", disallowed_tools=["Write"])
+        out = json.loads(
+            await server.update_agent("infra", permission_mode="none", disallowed_tools="Write")
+        )
+        assert out["hint"].endswith("--permission-mode none --disallowed-tools Write")
+
+    async def test_a_blank_mode_is_no_mode(self, tmp_path, monkeypatch):
+        path = self._config(tmp_path, monkeypatch)
+        assert "Nothing to update" in await server.update_agent("infra", permission_mode="  ")
+        assert json.loads(await server.add_agent("new", str(tmp_path), permission_mode="  "))
+        assert "permission_mode" not in yaml.safe_load(path.read_text())["agents"]["new"]
 
     async def test_the_setting_turns_it_off(self, tmp_path, monkeypatch):
         self._config(tmp_path, monkeypatch, {"mcp_can_raise_permissions": True})

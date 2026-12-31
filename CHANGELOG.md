@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-31
+
 ### Changed
 - **`add_agent` and `update_agent` no longer widen permissions.** A call that
   would let an agent do more (`permission_mode`, `allowed_tools`,
@@ -19,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `dispatch_dialogue`: the requester saw only the first 200 characters of the
   topic. It now gets all of it in its first turn.
+- `agent-dispatch job <id>` cut an error at 300 characters, in the middle of the
+  command it suggests. It now shows 2000 and says when there is more.
 
 ### Security
 - Releases are built with pinned, hash-checked tools, in a job that has no right
@@ -1134,7 +1138,8 @@ cache bounding, and stale-job recovery.
 - Dependabot for `pip` + `github-actions`, GitHub Actions pinned to
   commit SHAs for supply-chain integrity.
 
-[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.20.2...HEAD
+[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/ginkida/agent-dispatch/compare/v0.20.2...v0.21.0
 [0.20.2]: https://github.com/ginkida/agent-dispatch/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/ginkida/agent-dispatch/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/ginkida/agent-dispatch/compare/v0.19.0...v0.20.0

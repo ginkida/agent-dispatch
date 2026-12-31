@@ -1270,6 +1270,14 @@ class TestJobsCommands:
         out = CliRunner().invoke(cli, ["stats"], color=True)
         assert "52;c" in out.output and "\x1b]" not in out.output
 
+    def test_job_shows_the_whole_hint_or_says_it_is_cut(self, jobs_env):
+        for size, whole in ((900, True), (3000, False)):
+            job = jobs_env.create("infra", "t")
+            jobs_env.fail(job.id, "x" * size + " END")
+            out = CliRunner().invoke(cli, ["job", job.id]).output
+            assert ("END" in out) is whole
+            assert ("(cut; see --json)" in out) is not whole
+
     @pytest.mark.parametrize("command", ["jobs", "job", "gc"])
     def test_escape_sequences_of_an_agent_are_not_printed(self, jobs_env, command):
         evil = "a\x1b]52;c;ZXZpbA==\x07\x1b[2Jb"
