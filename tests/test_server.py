@@ -3839,7 +3839,7 @@ class TestConfigMutationInvalidatesCache:
         # Repointing / re-permissioning the agent invalidates its answers: the
         # cache key knows the NAME, not the directory or permission set.
         with patch.dict("os.environ", {"AGENT_DISPATCH_CONFIG": str(cfg_file)}):
-            await server.update_agent("infra", permission_mode="plan")
+            await server.update_agent("infra", disallowed_tools="Bash")
 
         with (
             patch.object(server, "_get_config", return_value=config),
@@ -5558,6 +5558,56 @@ class TestPermissionsAreNotRaisedOverMcp:
                 "disallowed_tools",
             ),
             ({"permission_mode": "a"}, {}, {"permission_mode": "b"}, "permission_mode"),
+            # Plan mode can let a classifier approve shell commands that these deny.
+            ({}, {}, {"permission_mode": "plan"}, "permission_mode"),
+            ({"permission_mode": "default"}, {}, {"permission_mode": "plan"}, "permission_mode"),
+            ({"permission_mode": "dontAsk"}, {}, {"permission_mode": "plan"}, "permission_mode"),
+            # A "!" deny rule cancels the ones before it.
+            (
+                {"disallowed_tools": ["Read(*.env)"]},
+                {},
+                {"disallowed_tools": "Read(*.env),Read(!.env)"},
+                "disallowed_tools",
+            ),
+            (
+                {"disallowed_tools": ["Read(*.env)"]},
+                {},
+                {"disallowed_tools": "Read(*.env),Grep Read(!.env)"},
+                "disallowed_tools",
+            ),
+            (
+                {"disallowed_tools": ["Read(!a.env)", "Read(*.env)"]},
+                {},
+                {"disallowed_tools": "Read(*.env),Read(!a.env)"},
+                "disallowed_tools",
+            ),
+            (
+                {},
+                {"default_disallowed_tools": ["Read(*.env)"]},
+                {"disallowed_tools": "Read(*.env),Read(!*.env)"},
+                "disallowed_tools",
+            ),
+            # With a path these reach more tools than their own name does.
+            (
+                {"disallowed_tools": ["Edit(//etc/**)"]},
+                {},
+                {"disallowed_tools": "Edit"},
+                "disallowed_tools",
+            ),
+            (
+                {"disallowed_tools": ["Read(./.env)"]},
+                {},
+                {"disallowed_tools": "Read"},
+                "disallowed_tools",
+            ),
+            (
+                {"disallowed_tools": ["WebFetch(domain:claude.ai)"]},
+                {},
+                {"disallowed_tools": "WebFetch"},
+                "disallowed_tools",
+            ),
+            ({"allowed_tools": ["Edit"]}, {}, {"allowed_tools": "Edit(//**)"}, "allowed_tools"),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read(//**)"}, "allowed_tools"),
             (
                 {"permission_mode": "plan"},
                 {"default_permission_mode": "bypassPermissions"},
@@ -5608,12 +5658,17 @@ class TestPermissionsAreNotRaisedOverMcp:
             ({"permission_mode": "bypassPermissions"}, {"permission_mode": "acceptEdits"}),
             ({"permission_mode": "bypassPermissions"}, {"permission_mode": "none"}),
             ({"permission_mode": "bypassPermissions"}, {"permission_mode": "bypassPermissions"}),
-            ({}, {"permission_mode": "plan"}),
+            ({"permission_mode": "bypassPermissions"}, {"permission_mode": "plan"}),
+            ({"permission_mode": "plan"}, {"permission_mode": "plan"}),
             ({"allowed_tools": ["Read", "Bash"]}, {"allowed_tools": "Read,Bash(git log:*)"}),
             ({"allowed_tools": ["Read"]}, {"allowed_tools": "none"}),
-            ({"allowed_tools": ["Read"]}, {"allowed_tools": "Read(src/my dir/**)"}),
+            ({"allowed_tools": ["Bash"]}, {"allowed_tools": "Bash(git log --oneline)"}),
             ({"allowed_tools": ["Read(x) Grep"]}, {"allowed_tools": "Read(x) Grep"}),
             ({"disallowed_tools": ["Bash(rm:*)"]}, {"disallowed_tools": "Bash,Write"}),
+            (
+                {"disallowed_tools": ["Read(*.env)", "Read(!a.env)"]},
+                {"disallowed_tools": "Read(*.env),Read(!a.env),Write,Read(b.env)"},
+            ),
         ],
     )
     async def test_keeping_or_narrowing_works(self, tmp_path, monkeypatch, agent, change):
@@ -5655,15 +5710,17 @@ class TestPermissionsAreNotRaisedOverMcp:
         before = path.read_text()
         for change in (
             {"permission_mode": "bypassPermissions"},
+            {"permission_mode": "plan"},
             {"allowed_tools": "Bash"},
             {"disallowed_tools": "Write"},
         ):
             out = json.loads(await server.add_agent("new", str(tmp_path), **change))
             assert list(out["raised"]) == list(change)
         assert path.read_text() == before
-        out = json.loads(await server.add_agent("new", str(tmp_path), permission_mode="plan"))
+        out = json.loads(await server.add_agent("new", str(tmp_path), disallowed_tools="Bash,Edit"))
         assert out["added"] == "new"
-        assert yaml.safe_load(path.read_text())["agents"]["new"]["permission_mode"] == "plan"
+        saved = yaml.safe_load(path.read_text())["agents"]["new"]
+        assert saved["disallowed_tools"] == ["Bash", "Edit"]
 
     async def test_the_command_keeps_the_limits_of_the_same_request(self, tmp_path, monkeypatch):
         import shlex
@@ -5696,6 +5753,56 @@ class TestPermissionsAreNotRaisedOverMcp:
             assert agent.disallowed_tools == expected
             path.write_text(path.read_text().replace("bypassPermissions", "plan"))
 
+    @pytest.mark.parametrize("clear", [False, True])
+    async def test_the_update_command_keeps_the_whole_request(self, tmp_path, monkeypatch, clear):
+        import shlex
+
+        from click.testing import CliRunner
+
+        from agent_dispatch.cli import cli
+        from agent_dispatch.config import load_config
+
+        path = self._config(
+            tmp_path,
+            monkeypatch,
+            max_budget_usd=5.0,
+            model="opus",
+            capabilities=["x"],
+            risky_capabilities=["y"],
+            instructions="old",
+        )
+        asked = {
+            "allowed_tools": "Bash",
+            "description": "-d; touch /tmp/x",
+            "timeout": 60,
+            "max_budget_usd": -1 if clear else 0.5,
+            "model": "none" if clear else "sonnet",
+            "capabilities": "none" if clear else "a,b",
+            "risky_capabilities": "none" if clear else "c",
+            "instructions": "none" if clear else "-Read only.\nNever push.",
+        }
+        before = path.read_text()
+        out = json.loads(await server.update_agent("infra", **asked))
+        assert path.read_text() == before
+        argv = shlex.split(out["hint"].split("in a terminal: ")[1])
+        result = CliRunner().invoke(cli, argv[1:])
+        assert result.exit_code == 0, result.output
+        by_user = load_config(path).agents["infra"]
+        assert by_user.allowed_tools == ["Bash"]
+        allow = "settings: {mcp_can_raise_permissions: true}"
+        path.write_text(before.replace("settings: {}", allow))
+        assert "updated" in json.loads(await server.update_agent("infra", **asked))
+        assert by_user == load_config(path).agents["infra"]
+
+    async def test_none_with_spaces_is_none(self, tmp_path, monkeypatch):
+        settings = {"default_allowed_tools": ["Bash"], "default_disallowed_tools": ["Edit"]}
+        self._config(
+            tmp_path, monkeypatch, settings, allowed_tools=["Read"], disallowed_tools=["Write"]
+        )
+        for field, default in (("allowed_tools", ["Bash"]), ("disallowed_tools", ["Edit"])):
+            out = json.loads(await server.update_agent("infra", **{field: " None "}))
+            assert out["raised"][field]["to"] == default
+
     async def test_the_setting_is_part_of_the_cache_key(self, tmp_path):
         # An agent can call update_agent itself: its answer depends on the setting.
         config = _make_config(tmp_path)
@@ -5711,14 +5818,14 @@ class TestPermissionsAreNotRaisedOverMcp:
             )
         )
         assert out["hint"].startswith("Repeat add_agent without permission_mode. ")
-        assert "--permission-mode default --disallowed-tools Write" in out["hint"]
+        assert "--permission-mode=default --disallowed-tools=Write" in out["hint"]
 
     async def test_the_command_repeats_an_unchanged_limit(self, tmp_path, monkeypatch):
         self._config(tmp_path, monkeypatch, permission_mode="default", disallowed_tools=["Write"])
         out = json.loads(
             await server.update_agent("infra", permission_mode="none", disallowed_tools="Write")
         )
-        assert out["hint"].endswith("--permission-mode none --disallowed-tools Write")
+        assert out["hint"].endswith("--permission-mode=none --disallowed-tools=Write")
 
     async def test_a_blank_mode_is_no_mode(self, tmp_path, monkeypatch):
         path = self._config(tmp_path, monkeypatch)
@@ -5835,6 +5942,120 @@ class TestPermissionsAreNotRaisedOverMcp:
         for out in (added, updated):
             assert f"with AGENT_DISPATCH_CONFIG={path} set" in out["hint"]
 
+    async def test_a_relative_config_is_named_in_full(self, tmp_path, monkeypatch):
+        path = self._config(tmp_path, monkeypatch)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AGENT_DISPATCH_CONFIG", path.name)
+        out = json.loads(await server.update_agent("infra", allowed_tools="Bash"))
+        assert f"with AGENT_DISPATCH_CONFIG={Path.cwd() / path.name} set" in out["hint"]
+
+    @staticmethod
+    def _worktree(tmp_path, project, relative=False, link=True):
+        """Make *project* a git worktree of tmp_path/main, as `git worktree add` does."""
+        main = tmp_path / "main"
+        entry = main / ".git" / "worktrees" / "app"
+        entry.mkdir(parents=True)
+        (main / ".claude").mkdir()
+        (main / ".claude" / "settings.local.json").write_text("{}")
+        (entry / "commondir").write_text("../..\n")
+        (entry / "gitdir").write_text(f"{project / '.git' if link else tmp_path / 'x'}\n")
+        target = os.path.relpath(entry, project) if relative else entry
+        (project / ".git").write_text(f"gitdir: {target}\n")
+        return main
+
+    @pytest.mark.parametrize("relative", [False, True])
+    @pytest.mark.parametrize("sub", ["", "sub"])
+    @pytest.mark.parametrize("trusted", [(), ("repo",)])
+    async def test_a_worktree_answers_for_its_main_repository(
+        self, tmp_path, monkeypatch, relative, sub, trusted
+    ):
+        # Claude Code runs the hooks in the main checkout's settings.local.json.
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, files=(), trusted=trusted)
+        main = self._worktree(tmp_path, project, relative)
+        (project / "sub").mkdir()
+        out = json.loads(await server.add_agent("new", str(project / sub)))
+        assert out["untrusted"] == [str((main / ".claude").resolve())]
+
+    async def test_trust_in_the_main_repository_covers_its_worktree(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=["main"])
+        self._worktree(tmp_path, project)
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
+    async def test_a_folder_cannot_borrow_trust(self, tmp_path, monkeypatch):
+        # Its .git names a trusted repository, which does not know this folder.
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=["main"])
+        self._worktree(tmp_path, project, link=False)
+        out = json.loads(await server.add_agent("new", str(project)))
+        assert out["untrusted"] == [str((project / ".claude").resolve())]
+
+    @pytest.mark.parametrize("text", ["", "x", "gitdir:", "gitdir: /nope", "gitdir: a\0b", b"\xff"])
+    async def test_an_odd_git_file_is_no_worktree(self, tmp_path, monkeypatch, text):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, files=())
+        (project / ".git").write_bytes(text if isinstance(text, bytes) else text.encode())
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
+    async def test_a_git_fifo_does_not_hang(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, files=())
+        os.mkfifo(project / ".git")
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
+    @pytest.mark.parametrize("spelling", ["case", "unicode"])
+    async def test_another_spelling_of_a_trusted_folder(self, tmp_path, monkeypatch, spelling):
+        import unicodedata
+
+        self._config(tmp_path, monkeypatch)
+        self._project(tmp_path, monkeypatch, trusted=["Caf\u00e9"])
+        folder = tmp_path / "Caf\u00e9"
+        (folder / ".claude").mkdir(parents=True)
+        other = tmp_path / (
+            "cAF\u00e9" if spelling == "case" else unicodedata.normalize("NFD", folder.name)
+        )
+        if not other.exists():
+            # Two different folders here: trust in one says nothing of the other.
+            (other / ".claude").mkdir(parents=True)
+            assert json.loads(await server.add_agent("new", str(other)))["untrusted"]
+            return
+        assert json.loads(await server.add_agent("new", str(other)))["added"] == "new"
+
+    async def test_home_in_another_spelling_is_still_home(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, ["../.claude/settings.json"])
+        monkeypatch.setenv("HOME", str(project.parent))
+        monkeypatch.setenv("USERPROFILE", str(project.parent))
+        other = tmp_path / "REPO" / "app"
+        if not other.exists():
+            pytest.skip("case-sensitive file system")
+        assert json.loads(await server.add_agent("new", str(other)))["added"] == "new"
+
+    @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs real permissions")
+    @pytest.mark.parametrize("files", [(), (".mcp.json",)])
+    async def test_a_locked_record_folder_is_no_trust(self, tmp_path, monkeypatch, files):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, files, trusted=["repo"])
+        (tmp_path / "claude").chmod(0)
+        try:
+            out = json.loads(await server.add_agent("new", str(project)))
+        finally:
+            (tmp_path / "claude").chmod(0o700)
+        assert out.get("added") == (None if files else "new")
+        assert bool(out.get("untrusted")) == bool(files)
+
+    @pytest.mark.parametrize("record", [".claude.json", ".claude/.config.json"])
+    async def test_the_default_place_of_the_record(self, tmp_path, monkeypatch, record):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=["repo"])
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+        assert json.loads(await server.add_agent("new", str(project)))["untrusted"]
+        (tmp_path / record).parent.mkdir(exist_ok=True)
+        (tmp_path / record).write_text((tmp_path / "claude" / ".claude.json").read_text())
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
     async def test_a_link_to_an_untrusted_folder_is_followed(self, tmp_path, monkeypatch):
         self._config(tmp_path, monkeypatch)
         project = self._project(tmp_path, monkeypatch, trusted=["link"])
@@ -5876,6 +6097,7 @@ class TestPermissionsAreNotRaisedOverMcp:
         assert result.exit_code == 0, result.output
         by_user = load_config(path).agents["new"]
         monkeypatch.setattr(server, "untrusted_project_files", lambda directory: [])
+        monkeypatch.setattr(server, "_refuse_raise", lambda *args: None)
         assert json.loads(await server.add_agent("same", str(project), **asked))["added"] == "same"
         assert by_user == load_config(path).agents["same"]
 
