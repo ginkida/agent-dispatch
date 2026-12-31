@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Every tool that waits (`dispatch`, `dispatch_session`, `dispatch_parallel`,
   `dispatch_stream`, `dispatch_dialogue`, `dispatch_wait`) sends a progress
-  notification once a minute. Claude Code aborts a call after 30 minutes without
-  one, and the log messages of `dispatch_stream` do not count, so a dispatch
-  allowed to run for two hours could not be awaited.
+  notification once a minute to a client that asks for progress, as Claude Code
+  does. It aborts a call after 30 minutes without one, and the log messages of
+  `dispatch_stream` do not count, so a dispatch allowed to run for two hours
+  could not be awaited.
 
 ### Fixed
 - A dispatched agent no longer inherits the server's stdin, which is the

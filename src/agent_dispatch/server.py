@@ -2629,7 +2629,8 @@ async def dispatch_wait(
 
     Args:
         job_id: ID returned by dispatch_async.
-        timeout_seconds: Max seconds to wait (default 60, capped at 3600).
+        timeout_seconds: Max seconds to wait (default 60, capped at 3600). A
+            client that takes no progress notifications may give up earlier.
     """
     if err := _validate_ref(job_id):
         return err

@@ -5396,22 +5396,39 @@ class TestProgressReports:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool", WAITING)
     async def test_a_waiting_call_reports_progress(self, tool, tmp_path, monkeypatch):
+        from mcp.server.session import ServerSession
         from mcp.shared.memory import create_connected_server_and_client_session
 
         monkeypatch.setattr(server, "_PROGRESS_INTERVAL", 0.05)
         arguments = dict(self.WAITING[tool])
+        store = server._get_job_store()
         if tool == "dispatch_wait":
-            job = server._get_job_store().create("infra", "t")
-            arguments = {"job_id": job.id, "timeout_seconds": 1}
+            job = store.create("infra", "t")
+            store.mark_running(job.id)
+            arguments = {"job_id": job.id, "timeout_seconds": 10}
+
+        # Recorded on the server's side: the client drops its callback together
+        # with the response, so it cannot see a notification that comes later.
+        sent = []
+        two_sent = threading.Event()
+        send = ServerSession.send_progress_notification
+
+        async def recorded(session, progress_token, progress, *args, **kw):
+            await send(session, progress_token, progress, *args, **kw)
+            sent.append(progress)
+            if len(sent) == 2:
+                two_sent.set()
+                if tool == "dispatch_wait":
+                    store.finish(job.id, _ok_dispatch_result("infra", "PAID"))
+
+        monkeypatch.setattr(ServerSession, "send_progress_notification", recorded)
 
         def slow(name, *args, **kw):
-            time.sleep(0.4)
+            two_sent.wait(10)
             return _ok_dispatch_result(name, "PAID [RESOLVED]")
 
-        seen = []
-
         async def on_progress(progress, total, message):
-            seen.append(progress)
+            pass  # having a callback makes the client send a progressToken
 
         with (
             patch.object(server, "_get_config", return_value=_make_config(tmp_path)),
@@ -5420,13 +5437,13 @@ class TestProgressReports:
         ):
             async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
                 answer = await client.call_tool(tool, arguments, progress_callback=on_progress)
-                during = len(seen)
-                await asyncio.sleep(0.2)
+                during = len(sent)
+                await asyncio.sleep(0.3)
         assert not answer.isError
-        assert "PAID" in answer.content[0].text or tool == "dispatch_wait"
+        assert "PAID" in answer.content[0].text
         assert during >= 2
-        assert seen == sorted(set(seen)), "progress must increase"
-        assert len(seen) == during, "progress after the response"
+        assert sent == sorted(set(sent)), "progress must increase"
+        assert len(sent) == during, "progress after the response"
 
     @pytest.mark.asyncio
     async def test_a_failing_report_does_not_cost_the_result(self, tmp_path, monkeypatch):
