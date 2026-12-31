@@ -1018,6 +1018,11 @@ def _run_captured(
         cmd,
         cwd=cwd,
         env=env,
+        # Never inherit fd 0: in the MCP server it is the client's request
+        # channel. `claude -p` reads stdin at startup, so it took the next
+        # request — the caller then waited for an answer that could not come —
+        # and, having got input, hung itself waiting for EOF.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -1697,6 +1702,7 @@ def dispatch_stream(
         proc = subprocess.Popen(
             cmd,
             cwd=str(agent.directory),
+            stdin=subprocess.DEVNULL,  # the server's requests; see _run_captured
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

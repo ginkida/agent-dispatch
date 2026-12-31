@@ -111,6 +111,7 @@ def _claude_supports_flag(claude_path: str, flag: str) -> bool | None:
     try:
         proc = subprocess.run(
             [claude_path, "--help"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -194,6 +195,7 @@ def init() -> None:
 
     result = subprocess.run(
         ["claude", "mcp", "add-json", "agent-dispatch", mcp_config, "--scope", "user"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
     )
@@ -1116,6 +1118,7 @@ def doctor(as_json: bool, strict: bool) -> None:
         try:
             result = subprocess.run(
                 [claude_path, "mcp", "list"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 # Strict decoding raised UnicodeDecodeError — a ValueError, so

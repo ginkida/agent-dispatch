@@ -1993,6 +1993,58 @@ class TestStreamPipeHandling:
                 except ProcessLookupError:
                     pass
 
+    @pytest.mark.parametrize("run", ["dispatch", "dispatch_stream"])
+    def test_the_agent_cannot_read_the_servers_stdin(self, tmp_path: Path, run):
+        """fd 0 of the MCP server is the client's request channel.
+
+        `claude -p` reads its stdin at startup. While it inherited ours, it
+        sometimes took the client's next JSON-RPC request: the server never saw
+        the call, and the session waited 30 minutes for the client's own limit.
+        """
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        cli = self._fake_cli(
+            bin_dir,
+            "import json, sys\n"
+            "taken = sys.stdin.readline()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, "
+            "'result': 'took: ' + repr(taken)}))\n",
+        )
+        host = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from agent_dispatch import runner\n"
+            "from agent_dispatch.models import AgentConfig, Settings\n"
+            f"runner._find_claude = lambda: {str(cli)!r}\n"
+            f"agent = AgentConfig(directory=Path({str(tmp_path)!r}), timeout=10)\n"
+            f"result = runner.{run}('test', 'task', agent, Settings(usage_log=False))\n"
+            "print(result.result, '|', sys.stdin.readline().strip())\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", host],
+            input="NEXT REQUEST\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "PYTHONPATH": str(Path(runner_module.__file__).parents[1])},
+        )
+        assert proc.stdout.strip() == "took: '' | NEXT REQUEST", proc.stderr
+
+    def test_no_spawn_inherits_stdin(self):
+        import ast
+
+        spawns = {}
+        for path in Path(runner_module.__file__).parent.glob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in (
+                    "subprocess.run",
+                    "subprocess.Popen",
+                ):
+                    stdin = [ast.unparse(k.value) for k in node.keywords if k.arg == "stdin"]
+                    spawns[f"{path.name}:{node.lineno}"] = stdin
+        assert len(spawns) >= 6
+        assert all(v == ["subprocess.DEVNULL"] for v in spawns.values()), spawns
+
     @pytest.mark.parametrize("run", [dispatch, dispatch_stream], ids=["ordinary", "stream"])
     def test_chatty_stderr_does_not_deadlock(self, tmp_path: Path, run):
         # 1 MiB of stderr — far past the ~64 KiB pipe buffer. Before stderr was
