@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     is available, the classifier can approve shell commands in plan mode. Only
     `bypassPermissions` can still be changed to `plan`.
   - `default` in place of `auto` or `dontAsk`.
+  - an `allowed_tools` list without its `!` rule, or with that rule moved.
 - `add_agent` checks the main checkout of a git worktree too: Claude Code runs the
   hooks in its `.claude/settings.local.json`. A `.git` file or link that git itself
   would not write is refused.
@@ -34,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `update_agent` accepts `dontAsk` in place of `default` or `acceptEdits`.
 - The command in a refusal of `update_agent` has everything the call asked for. It
   left out the budget, timeout, model, description, labels and instructions.
+- A refused `add_agent` gives one `agent-dispatch add` command for the whole request.
+  Before, the hint said to repeat the call without the refused fields first.
 - That command names a relative `AGENT_DISPATCH_CONFIG` by its full path.
 - `" none "` with spaces clears a field in `update_agent`, as in the CLI.
 

@@ -2066,11 +2066,10 @@ async def add_agent(
             risky_capabilities=parsed_risky_capabilities,
             instructions=instructions.strip(),
         )
-        asked = [f for f in _PERMISSION_FIELDS if getattr(added, f) is not None]
         bare = AgentConfig(directory=dir_path)
         if err := _refuse_untrusted(name, bare, added, config):
             return err
-        if err := _refuse_raise(name, bare, added, config, asked, True):
+        if err := _refuse_raise(name, bare, added, config):
             return err
         config.agents[name] = added
         save_config(config)
@@ -2229,14 +2228,13 @@ def _refuse_raise(
     before: AgentConfig,
     after: AgentConfig,
     config: DispatchConfig,
-    asked: list[str],
-    new: bool = False,
+    updated: list[str] | None = None,
 ) -> str | None:
     """Error JSON when a tool call would widen an agent's permissions, else None.
 
     A guard rail, not a boundary: a session that can run shell commands can run
     the CLI too. But that command goes through the user's own permission prompt
-    and says what it does.
+    and says what it does. *updated* are the fields of an update, None for a new agent.
     """
     if config.settings.mcp_can_raise_permissions:
         return None
@@ -2245,16 +2243,16 @@ def _refuse_raise(
         return None
     # Everything in the request, not only the raised fields: a limit asked for in
     # the same call must not get lost on the way to the terminal.
-    command = ["agent-dispatch", "update", name, *_cli_options(after, asked)]
-    # Only the raised ones here: until the user agrees, the limits must hold.
-    first = f"Repeat add_agent without {', '.join(raised)}. " if new else ""
-    ask = f"{first}If the user agrees, they run this {_in_terminal(command)}"
+    if updated is None:
+        command = _add_command(name, after)
+    else:
+        command = ["agent-dispatch", "update", name, *_cli_options(after, updated)]
     return _dumps(
         {
-            "error": f"Not changed: this would give agent '{name}' more permissions "
-            f"({', '.join(raised)}), which only the user can do.",
+            "error": f"Not {'added' if updated is None else 'changed'}: this would give agent "
+            f"'{name}' more permissions ({', '.join(raised)}), which only the user can do.",
             "raised": raised,
-            "hint": ask,
+            "hint": f"If the user agrees, they run this {_in_terminal(command)}",
         },
         indent=2,
     )
@@ -2277,12 +2275,25 @@ def _cli_options(agent: AgentConfig, fields: Iterable[str]) -> list[str]:
     return options
 
 
+def _add_command(name: str, agent: AgentConfig) -> list[str]:
+    fields = ["description", "timeout"]
+    fields += [f for f in ("max_budget_usd", *_PERMISSION_FIELDS) if getattr(agent, f) is not None]
+    fields += [
+        f for f in ("capabilities", "risky_capabilities", "instructions") if getattr(agent, f)
+    ]
+    return ["agent-dispatch", "add", name, str(agent.directory), *_cli_options(agent, fields)]
+
+
 def _in_terminal(command: list[str]) -> str:
     # A terminal without the server's setting would change another config file,
     # and so would one in another folder if the path is relative.
     own = os.environ.get("AGENT_DISPATCH_CONFIG")
-    where = f"with AGENT_DISPATCH_CONFIG={Path(own).absolute()} set, " if own else ""
-    return f"{where}in a terminal: {shlex.join(command)}"
+    if not own:
+        return f"in a terminal: {shlex.join(command)}"
+    # abspath() takes ".." off the text, which is wrong after a link, except on
+    # Windows, where the system does the same and absolute() leaves "C:x" as it is.
+    path = os.path.abspath(own) if os.name == "nt" else Path(own).absolute()
+    return f"with AGENT_DISPATCH_CONFIG={path} set, in a terminal: {shlex.join(command)}"
 
 
 def _refuse_untrusted(
@@ -2294,19 +2305,12 @@ def _refuse_untrusted(
     if not (found := untrusted_project_files(agent.directory)):
         return None
     raised = raised_permissions(bare, agent, config.settings)
-    # The whole request: a limit or a standing order must not get lost.
-    fields = ["description", "timeout"]
-    fields += [f for f in ("max_budget_usd", *_PERMISSION_FIELDS) if getattr(agent, f) is not None]
-    fields += [
-        f for f in ("capabilities", "risky_capabilities", "instructions") if getattr(agent, f)
-    ]
-    command = ["agent-dispatch", "add", name, str(agent.directory), *_cli_options(agent, fields)]
     refusal: dict = {
         "error": f"Not added: the user has not trusted {agent.directory} in Claude Code, "
         "and a dispatch would run the hooks set there.",
         "untrusted": [str(path) for path in found],
         "hint": "The user should look at these files. If they trust them, they run this "
-        + _in_terminal(command),
+        + _in_terminal(_add_command(name, agent)),
     }
     if raised:
         refusal["error"] += f" It would also get wider permissions ({', '.join(raised)})."

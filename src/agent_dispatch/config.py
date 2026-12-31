@@ -360,10 +360,10 @@ def untrusted_project_files(directory: Path) -> list[Path]:
     _, found = look(directory)
     try:
         worktree = _worktree(directory)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, RuntimeError) as err:
         logger.debug("Unusual .git for %s: %s", directory, err)
-        git = next(p for f in (directory, *directory.parents) if os.path.lexists(p := f / ".git"))
-        return [*found, git]
+        gits = (folder / ".git" for folder in (directory, *directory.parents))
+        return [*found, next(filter(os.path.lexists, gits), directory / ".git")]
     if worktree:
         common, knows_it = worktree
         if common.name == ".git":
@@ -413,10 +413,13 @@ def _worktree(directory: Path) -> tuple[Path, bool] | None:
     text = read_project_file(git)
     if not text.startswith("gitdir: "):
         raise ValueError("not a gitdir file")
-    entry = _plain_path(folder, text.removeprefix("gitdir: "))
+    target = _one_line(text.removeprefix("gitdir: "))
+    entry = _plain_path(folder, target)
     if not os.path.lexists(entry / "commondir"):
         return None  # a submodule, or a git folder kept elsewhere
-    common = _plain_path(entry, read_project_file(entry / "commondir"))
+    # From the entry as it is written: with a link on the way, that is another folder.
+    written = Path(os.path.normpath(os.path.join(folder, target)))
+    common = _plain_path(written, read_project_file(entry / "commondir"))
     if common.name != ".git" and common.name.casefold() == ".git":
         raise ValueError("another spelling of .git")
     try:
@@ -426,7 +429,7 @@ def _worktree(directory: Path) -> tuple[Path, bool] | None:
             and back.name == ".git"
             and _same_folder(back.parent, folder)
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         knows_it = False
     return common, knows_it
 
@@ -446,9 +449,12 @@ def _plain_path(base: Path, text: str) -> Path:
     """
     path = os.path.join(base, _one_line(text))
     plain = os.path.normpath(path)
+    # First, so that the system's limit on links stops a long chain of them.
+    if not os.path.isdir(path) or not os.path.isdir(plain):
+        raise ValueError("no such folder")
     real = os.path.realpath(plain)
     parent = os.path.join(os.path.realpath(os.path.dirname(plain)), os.path.basename(plain))
-    if not real == parent == os.path.realpath(path) or not os.path.isdir(real):
+    if not real == parent == os.path.realpath(path):
         raise ValueError("not a plain path")
     return Path(real)
 

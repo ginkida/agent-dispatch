@@ -100,7 +100,9 @@ def raised_permissions(
     old = tools(before.allowed_tools, settings.default_allowed_tools)
     new = tools(after.allowed_tools, settings.default_allowed_tools)
     bare_applies = new_mode in _BARE_RULES_APPLY
-    if not all(covered(tool, old) if bare_applies else tool in old for tool in new):
+    # A "!" rule limits the allow rules before it as well: without it they reach further.
+    unlimited = any("!" in tool for tool in old) and new not in (old, [])
+    if unlimited or not all(covered(tool, old) if bare_applies else tool in old for tool in new):
         raised["allowed_tools"] = {"from": old, "to": new}
 
     old = tools(before.disallowed_tools, settings.default_disallowed_tools)
