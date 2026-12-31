@@ -421,6 +421,8 @@ Register a new project directory as an agent. Description is auto-generated from
 
 An agent added this way gets the permissions in `settings` at most. See [`update_agent`](#update_agent).
 
+A folder with a `.claude` directory or `.mcp.json`, there or above it, is refused until you have trusted it in Claude Code: a dispatch runs its hooks whatever the agent's limits are. The answer lists the files in `untrusted` and has the `agent-dispatch add ...` command in `hint`. `mcp_can_raise_permissions: true` turns this check off too.
+
 ### `update_agent`
 
 Update an existing agent's configuration. Only non-empty fields are changed. Pass `"none"` to clear a field.
@@ -646,7 +648,7 @@ settings:
   # usage_log: true         # record every dispatch in usage.jsonl (cost, duration, outcome).
   #                         # Powers `agent-dispatch stats`, the `typical` block and the
   #                         # measured timeout suggestion. false = record nothing.
-  # mcp_can_raise_permissions: true  # let add_agent / update_agent widen permissions (default: false)
+  # mcp_can_raise_permissions: true  # let add_agent / update_agent widen permissions, and add_agent add untrusted folders (default: false)
   # job_retention_days: 30  # 0 (default) = never prune. See "Job retention" below.
   cache:
     enabled: true

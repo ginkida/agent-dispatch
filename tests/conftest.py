@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -40,6 +41,16 @@ def _spawned_program_names(args, kwargs) -> list[str]:
     except (TypeError, ValueError, StopIteration):
         pass
     return [Path(name).name for name in names]
+
+
+@pytest.fixture(autouse=True)
+def _own_trust_record(monkeypatch, tmp_path_factory):
+    """Tests see no trust record but this one, which trusts their own folders."""
+    root = tmp_path_factory.getbasetemp().resolve()
+    record = {"projects": {str(root): {"hasTrustDialogAccepted": True}}}
+    folder = tmp_path_factory.mktemp("claude")
+    (folder / ".claude.json").write_text(json.dumps(record))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(folder))
 
 
 @pytest.fixture(autouse=True)

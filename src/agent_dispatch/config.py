@@ -302,6 +302,39 @@ def save_config(config: DispatchConfig, path: Path | None = None) -> None:
         raise
 
 
+def untrusted_project_files(directory: Path) -> list[Path]:
+    """What in an untrusted *directory* could run code at dispatch.
+
+    ``claude -p`` asks nobody whether to trust a folder: it runs the hooks in the
+    project's own settings, whatever limits the agent has. So this uses the answer
+    the user gave Claude Code in that folder or one above it, and is empty then.
+    The folders above count here as well, since Claude Code reads configuration
+    from them, except the user's own ``~/.claude``. A record that cannot be read
+    is no trust.
+    """
+    home = Path.home()
+    own = os.environ.get("CLAUDE_CONFIG_DIR")
+    record = Path(own or home / ".claude") / ".config.json"  # older; wins if it is there
+    if not record.exists():
+        record = Path(own or home) / ".claude.json"
+    projects: object = None
+    try:
+        projects = json.loads(record.read_text(encoding="utf-8"))["projects"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        logger.debug("No readable trust record at %s", record)
+
+    found: list[Path] = []
+    for folder in (directory, *directory.parents):
+        if folder == home.resolve():
+            break
+        # Forward slashes on Windows too: that is how Claude Code writes the key.
+        project = projects.get(folder.as_posix()) if isinstance(projects, dict) else None
+        if isinstance(project, dict) and project.get("hasTrustDialogAccepted") is True:
+            return []
+        found += [p for name in (".claude", ".mcp.json") if os.path.lexists(p := folder / name)]
+    return found
+
+
 def _collect_mcp_servers(directory: Path) -> list[str]:
     """Collect MCP server names from all known config locations."""
     servers: list[str] = []

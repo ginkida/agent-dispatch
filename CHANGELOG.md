@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `update_agent` and `add_agent` took a value such as `Read(x) Bash` for a narrower
+  `Read`, but the `claude` CLI reads two rules in it and grants `Bash`. Only a
+  single rule counts as narrower now.
+- `add_agent` refuses a folder with a `.claude` directory or `.mcp.json`, there or
+  above it, that you have not trusted in Claude Code. A dispatch runs the hooks of
+  such a folder even with `permission_mode: plan`. The answer has the command for
+  you to run. `agent-dispatch add` in a terminal works as before, and so does
+  `mcp_can_raise_permissions: true`.
+
 ## [0.21.0] - 2026-12-31
 
 ### Changed
