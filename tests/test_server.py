@@ -5536,6 +5536,13 @@ class TestPermissionsAreNotRaisedOverMcp:
             ({"permission_mode": "plan"}, {}, {"permission_mode": "default"}, "permission_mode"),
             ({"permission_mode": "plan"}, {}, {"permission_mode": "none"}, "permission_mode"),
             ({}, {}, {"permission_mode": "acceptEdits"}, "permission_mode"),
+            # One value, but two rules to the CLI.
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read(x) Bash"}, "allowed_tools"),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read() Bash"}, "allowed_tools"),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read(x)Bash"}, "allowed_tools"),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read(x) B(y)"}, "allowed_tools"),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read(x\n) Bash"}, "allowed_tools"),
+            ({"allowed_tools": ["Read"]}, {}, {"allowed_tools": "Read(x"}, "allowed_tools"),
             # Unset: Claude Code's own settings decide, and they may say "plan"
             # or "bypassPermissions".
             ({}, {}, {"permission_mode": "default"}, "permission_mode"),
@@ -5600,6 +5607,8 @@ class TestPermissionsAreNotRaisedOverMcp:
             ({}, {"permission_mode": "plan"}),
             ({"allowed_tools": ["Read", "Bash"]}, {"allowed_tools": "Read,Bash(git log:*)"}),
             ({"allowed_tools": ["Read"]}, {"allowed_tools": "none"}),
+            ({"allowed_tools": ["Read"]}, {"allowed_tools": "Read(src/my dir/**)"}),
+            ({"allowed_tools": ["Read(x) Grep"]}, {"allowed_tools": "Read(x) Grep"}),
             ({"disallowed_tools": ["Bash(rm:*)"]}, {"disallowed_tools": "Bash,Write"}),
         ],
     )
@@ -5712,6 +5721,164 @@ class TestPermissionsAreNotRaisedOverMcp:
         assert "Nothing to update" in await server.update_agent("infra", permission_mode="  ")
         assert json.loads(await server.add_agent("new", str(tmp_path), permission_mode="  "))
         assert "permission_mode" not in yaml.safe_load(path.read_text())["agents"]["new"]
+
+    @staticmethod
+    def _project(tmp_path, monkeypatch, files=(".claude/settings.json",), trusted=()):
+        """A project with *files*, and Claude Code's record of the *trusted* folders."""
+        project = tmp_path / "repo" / "app"
+        project.mkdir(parents=True)
+        for file in files:
+            (project / file).parent.mkdir(parents=True, exist_ok=True)
+            (project / file).write_text("{}")
+        # Nothing at or above the home folder counts.
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+        (tmp_path / "claude").mkdir()
+        projects = {str(tmp_path / path): {"hasTrustDialogAccepted": True} for path in trusted}
+        (tmp_path / "claude" / ".claude.json").write_text(json.dumps({"projects": projects}))
+        return project
+
+    @pytest.mark.parametrize(
+        ("file", "found"),
+        [
+            (".claude/settings.json", ".claude"),
+            (".claude/settings.local.json", ".claude"),
+            (".claude/skills/x/SKILL.md", ".claude"),
+            (".mcp.json", ".mcp.json"),
+            # Claude Code can read these from the folders above, too.
+            ("../.claude/settings.json", "../.claude"),
+            ("../.mcp.json", "../.mcp.json"),
+        ],
+    )
+    async def test_a_folder_that_can_run_code_needs_trust(self, tmp_path, monkeypatch, file, found):
+        path = self._config(tmp_path, monkeypatch)
+        before = path.read_text()
+        project = self._project(tmp_path, monkeypatch, [file])
+        out = json.loads(await server.add_agent("new", str(project)))
+        assert out["untrusted"] == [str((project / found).resolve())]
+        assert path.read_text() == before
+
+    @pytest.mark.parametrize("trusted", ["repo/app", "repo"])
+    async def test_a_folder_trusted_in_claude_code_is_added(self, tmp_path, monkeypatch, trusted):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=[trusted])
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
+    @pytest.mark.parametrize("trusted", ["repo/app/sub", "repo/ap", "other"])
+    async def test_trust_in_another_folder_does_not_count(self, tmp_path, monkeypatch, trusted):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=[trusted])
+        assert json.loads(await server.add_agent("new", str(project)))["untrusted"]
+
+    @pytest.mark.parametrize(
+        "record",
+        [None, "", "[]", "{", '{"projects": []}', "[" * 100_000, '{"projects": {"%s": 1}}'],
+    )
+    async def test_an_unreadable_trust_record_is_no_trust(self, tmp_path, monkeypatch, record):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch)
+        file = tmp_path / "claude" / ".claude.json"
+        file.unlink()
+        if record is not None:
+            file.write_text(record.replace("%s", str(project)))
+        assert json.loads(await server.add_agent("new", str(project)))["untrusted"]
+
+    async def test_the_older_record_wins_as_in_claude_code(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=["repo/app"])
+        older = tmp_path / "claude" / ".config.json"
+        older.write_text('{"projects": {}}')
+        assert json.loads(await server.add_agent("new", str(project)))["untrusted"]
+        older.write_text((tmp_path / "claude" / ".claude.json").read_text())
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
+    def test_windows_records_use_forward_slashes(self, tmp_path, monkeypatch):
+        from pathlib import PureWindowsPath
+
+        from agent_dispatch.config import untrusted_project_files
+
+        self._project(tmp_path, monkeypatch)
+        monkeypatch.setattr("os.path.lexists", lambda path: True)
+        folder = PureWindowsPath(r"D:\Code\App")
+        assert untrusted_project_files(folder)
+        record = {"projects": {"D:/Code": {"hasTrustDialogAccepted": True}}}
+        (tmp_path / "claude" / ".claude.json").write_text(json.dumps(record))
+        assert untrusted_project_files(folder) == []
+
+    async def test_wider_permissions_and_no_trust_take_one_command(self, tmp_path, monkeypatch):
+        import shlex
+
+        from click.testing import CliRunner
+
+        from agent_dispatch.cli import cli
+        from agent_dispatch.config import load_config
+
+        path = self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch)
+        out = json.loads(await server.add_agent("new", str(project), allowed_tools="Read"))
+        assert out["untrusted"]
+        assert list(out["raised"]) == ["allowed_tools"]
+        argv = shlex.split(out["hint"].split("in a terminal: ")[1])
+        assert CliRunner().invoke(cli, argv[1:]).exit_code == 0
+        assert load_config(path).agents["new"].allowed_tools == ["Read"]
+
+    async def test_the_command_names_the_config_it_is_for(self, tmp_path, monkeypatch):
+        path = self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch)
+        added = json.loads(await server.add_agent("new", str(project)))
+        updated = json.loads(await server.update_agent("infra", allowed_tools="Bash"))
+        for out in (added, updated):
+            assert f"with AGENT_DISPATCH_CONFIG={path} set" in out["hint"]
+
+    async def test_a_link_to_an_untrusted_folder_is_followed(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, trusted=["link"])
+        (tmp_path / "link").symlink_to(project)
+        assert json.loads(await server.add_agent("new", str(tmp_path / "link")))["untrusted"]
+
+    async def test_the_users_own_settings_are_not_the_projects(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch, ["../.claude/settings.json"])
+        monkeypatch.setenv("HOME", str(project.parent))
+        monkeypatch.setenv("USERPROFILE", str(project.parent))
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
+
+    async def test_the_add_command_does_it_with_everything_asked(self, tmp_path, monkeypatch):
+        import shlex
+
+        from click.testing import CliRunner
+
+        from agent_dispatch.cli import cli
+        from agent_dispatch.config import load_config
+
+        path = self._config(tmp_path, monkeypatch)
+        project = self._project(tmp_path, monkeypatch)
+        asked = {
+            "description": "-d; touch /tmp/x",
+            "timeout": 60,
+            "max_budget_usd": 1.5,
+            "permission_mode": "plan",
+            "allowed_tools": ",",
+            "disallowed_tools": "Bash,Write",
+            "capabilities": "a,b",
+            "risky_capabilities": "c",
+            "instructions": "Read only.\nNever write.",
+        }
+        out = json.loads(await server.add_agent("new", str(project), **asked))
+        argv = shlex.split(out["hint"].split("in a terminal: ")[1])
+        assert argv[:2] == ["agent-dispatch", "add"]
+        result = CliRunner().invoke(cli, argv[1:])
+        assert result.exit_code == 0, result.output
+        by_user = load_config(path).agents["new"]
+        monkeypatch.setattr(server, "untrusted_project_files", lambda directory: [])
+        assert json.loads(await server.add_agent("same", str(project), **asked))["added"] == "same"
+        assert by_user == load_config(path).agents["same"]
+
+    async def test_the_setting_allows_an_untrusted_folder(self, tmp_path, monkeypatch):
+        self._config(tmp_path, monkeypatch, {"mcp_can_raise_permissions": True})
+        project = self._project(tmp_path, monkeypatch)
+        assert json.loads(await server.add_agent("new", str(project)))["added"] == "new"
 
     async def test_the_setting_turns_it_off(self, tmp_path, monkeypatch):
         self._config(tmp_path, monkeypatch, {"mcp_can_raise_permissions": True})

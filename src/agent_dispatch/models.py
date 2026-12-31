@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -57,8 +58,10 @@ def raised_permissions(
         return default if own is None else own
 
     def covered(tool: str, by: list[str]) -> bool:
-        # "Bash" includes "Bash(git log:*)".
-        return tool in by or ("(" in tool and tool.split("(", 1)[0] in by)
+        # "Bash" includes "Bash(git log:*)". It must be one rule and nothing else:
+        # the CLI splits a value at spaces, so "Read(x) Bash" grants Bash as well.
+        rule = re.fullmatch(r"([\w-]+)\([^()\r\n]*\)", tool)
+        return tool in by or (rule is not None and rule[1] in by)
 
     raised: dict[str, dict[str, object]] = {}
     old_mode, new_mode = mode(before), mode(after)

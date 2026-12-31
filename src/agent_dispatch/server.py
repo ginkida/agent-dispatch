@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import math
+import os
 import shlex
 import sys
 import threading
@@ -32,6 +33,7 @@ from .config import (
     load_config,
     read_project_file,
     save_config,
+    untrusted_project_files,
 )
 from .jobs import (
     ActiveSessionJobError,
@@ -1980,7 +1982,9 @@ async def add_agent(
 ) -> str:
     """Register a project directory as a dispatchable agent.
 
-    The directory must exist. If no description is provided, one is
+    The directory must exist. One with a .claude folder or .mcp.json that the
+    user has not trusted in Claude Code is refused: a dispatch would run its
+    hooks. Relay the hint to the user. If no description is provided, one is
     auto-generated from the project's files (CLAUDE.md, MCP servers,
     package.json/pyproject.toml, stack indicators).
 
@@ -2064,7 +2068,10 @@ async def add_agent(
             instructions=instructions.strip(),
         )
         asked = [f for f in _PERMISSION_FIELDS if getattr(added, f) is not None]
-        if err := _refuse_raise(name, AgentConfig(directory=dir_path), added, config, asked, True):
+        bare = AgentConfig(directory=dir_path)
+        if err := _refuse_untrusted(name, bare, added, config):
+            return err
+        if err := _refuse_raise(name, bare, added, config, asked, True):
             return err
         config.agents[name] = added
         save_config(config)
@@ -2247,7 +2254,7 @@ def _refuse_raise(
         command += ["--" + field.replace("_", "-"), text]
     # Only the raised ones here: until the user agrees, the limits must hold.
     first = f"Repeat add_agent without {', '.join(raised)}. " if new else ""
-    ask = f"{first}If the user agrees, they run this in a terminal: {shlex.join(command)}"
+    ask = f"{first}If the user agrees, they run this {_in_terminal(command)}"
     return _dumps(
         {
             "error": f"Not changed: this would give agent '{name}' more permissions "
@@ -2257,6 +2264,52 @@ def _refuse_raise(
         },
         indent=2,
     )
+
+
+def _in_terminal(command: list[str]) -> str:
+    # A terminal without the server's setting would change another config file.
+    own = os.environ.get("AGENT_DISPATCH_CONFIG")
+    where = f"with AGENT_DISPATCH_CONFIG={own} set, " if own else ""
+    return f"{where}in a terminal: {shlex.join(command)}"
+
+
+def _refuse_untrusted(
+    name: str, bare: AgentConfig, agent: AgentConfig, config: DispatchConfig
+) -> str | None:
+    """Error JSON when a dispatch to the new *agent* could run a stranger's hooks."""
+    if config.settings.mcp_can_raise_permissions:
+        return None
+    if not (found := untrusted_project_files(agent.directory)):
+        return None
+    raised = raised_permissions(bare, agent, config.settings)
+    # The whole request: a limit or a standing order must not get lost.
+    options = {
+        "description": agent.description,
+        "timeout": agent.timeout,
+        "max-budget-usd": agent.max_budget_usd,
+        "permission-mode": agent.permission_mode,
+        "allowed-tools": agent.allowed_tools,
+        "disallowed-tools": agent.disallowed_tools,
+        "capabilities": agent.capabilities or None,
+        "risky-capabilities": agent.risky_capabilities or None,
+        "instructions": agent.instructions or None,
+    }
+    command = ["agent-dispatch", "add", name, str(agent.directory)]
+    for option, value in options.items():
+        if value is not None:
+            text = (",".join(value) or ",") if isinstance(value, list) else str(value)
+            command.append(f"--{option}={text}")
+    refusal: dict = {
+        "error": f"Not added: the user has not trusted {agent.directory} in Claude Code, "
+        "and a dispatch would run the hooks set there.",
+        "untrusted": [str(path) for path in found],
+        "hint": "The user should look at these files. If they trust them, they run this "
+        + _in_terminal(command),
+    }
+    if raised:
+        refusal["error"] += f" It would also get wider permissions ({', '.join(raised)})."
+        refusal["raised"] = raised
+    return _dumps(refusal, indent=2)
 
 
 def _apply_agent_updates(

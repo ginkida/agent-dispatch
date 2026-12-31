@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] - 2027-01-01
+
+### Security
+- `update_agent` and `add_agent` took a value such as `Read(x) Bash` for a narrower
+  `Read`, but the `claude` CLI reads two rules in it and grants `Bash`. Only a
+  single rule counts as narrower now.
+- `add_agent` refuses a folder with a `.claude` directory or `.mcp.json`, there or
+  above it, that you have not trusted in Claude Code. A dispatch runs the hooks of
+  such a folder even with `permission_mode: plan`. The answer has the command for
+  you to run. `agent-dispatch add` in a terminal works as before, and so does
+  `mcp_can_raise_permissions: true`.
+
 ## [0.21.0] - 2026-12-31
 
 ### Changed
@@ -1138,7 +1150,8 @@ cache bounding, and stale-job recovery.
 - Dependabot for `pip` + `github-actions`, GitHub Actions pinned to
   commit SHAs for supply-chain integrity.
 
-[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.21.1...HEAD
+[0.21.1]: https://github.com/ginkida/agent-dispatch/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/ginkida/agent-dispatch/compare/v0.20.2...v0.21.0
 [0.20.2]: https://github.com/ginkida/agent-dispatch/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/ginkida/agent-dispatch/compare/v0.20.0...v0.20.1

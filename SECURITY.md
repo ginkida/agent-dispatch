@@ -51,6 +51,12 @@ mind, the security-relevant areas are:
   add it again, which leaves it with the defaults from `settings`, so put the
   limits you want for new agents in `default_disallowed_tools`. An agent with
   its own `disallowed_tools` does not inherit that list: repeat them there.
+- A dispatch runs the hooks in the settings of the agent's folder, whatever the
+  agent's own limits are. So `add_agent` refuses a
+  folder with a `.claude` directory or `.mcp.json` unless you have trusted it, or
+  a folder above it, in Claude Code. It looks only when the agent is added: files
+  that appear later run too. `agent-dispatch add` does not check, so look at the
+  folder first.
 - A dispatched agent running with broad permissions can, in principle, start
   its own `claude`/dispatch chain. Recursion depth (`AGENT_DISPATCH_DEPTH`,
   bounded by `max_dispatch_depth`) is **best-effort**: it crosses the process
