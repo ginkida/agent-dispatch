@@ -1257,6 +1257,19 @@ class TestJobsCommands:
             assert "\x1b]" not in out.output, args
             assert "\U0001f469\u200d\U0001f4bb" in out.output, args
 
+    def test_escape_sequences_of_a_task_and_a_model_are_not_printed(self, tmp_config, tmp_path):
+        evil = "a\x1b]52;c;ZXZpbA==\x07b"
+        tmp_config.write_text(yaml.safe_dump({"agents": {"a": {"directory": str(tmp_path)}}}))
+        answer = DispatchResult(agent="a", success=True, result=evil)
+        with patch("agent_dispatch.runner.dispatch", return_value=answer):
+            out = CliRunner().invoke(cli, ["test", "a", evil], color=True)
+        assert "Task: a" in out.output and "\x1b]" not in out.output
+
+        record = {"t": time.time(), "agent": "a", "ok": False, "err": evil, "models": {evil: 9}}
+        Path(os.environ["AGENT_DISPATCH_USAGE_LOG"]).write_text(json.dumps(record) + "\n")
+        out = CliRunner().invoke(cli, ["stats"], color=True)
+        assert "52;c" in out.output and "\x1b]" not in out.output
+
     @pytest.mark.parametrize("command", ["jobs", "job", "gc"])
     def test_escape_sequences_of_an_agent_are_not_printed(self, jobs_env, command):
         evil = "a\x1b]52;c;ZXZpbA==\x07\x1b[2Jb"

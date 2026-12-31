@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-31
+
 ### Security
 - The task text could be read by the `claude` CLI as a command-line option. `-p`
   takes no value, so a task that started with `-` and came without `caller`,
@@ -1115,7 +1117,8 @@ cache bounding, and stale-job recovery.
 - Dependabot for `pip` + `github-actions`, GitHub Actions pinned to
   commit SHAs for supply-chain integrity.
 
-[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.20.2...HEAD
+[0.20.2]: https://github.com/ginkida/agent-dispatch/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/ginkida/agent-dispatch/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/ginkida/agent-dispatch/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/ginkida/agent-dispatch/compare/v0.18.0...v0.19.0

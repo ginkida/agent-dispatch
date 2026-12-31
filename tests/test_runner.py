@@ -2505,6 +2505,31 @@ class TestPromptDelivery:
         assert self._run(tmp_path, run).result == "- задача"
         assert list(home.iterdir()) == []
 
+    def test_a_full_temp_directory_is_not_fatal(self, tmp_path: Path, run, monkeypatch):
+        real = tempfile.TemporaryFile
+        opened = []
+
+        class Full:
+            def __init__(self):
+                self.closed = False
+
+            def write(self, data):
+                return len(data)
+
+            def seek(self, _):
+                raise OSError(28, "No space left on device")
+
+            def close(self):
+                self.closed = True
+
+        def temporary_file(dir=None):
+            opened.append(Full() if dir is None else real(dir=dir))
+            return opened[-1]
+
+        monkeypatch.setattr(runner_module.tempfile, "TemporaryFile", temporary_file)
+        assert self._run(tmp_path, run).result == "- задача"
+        assert len(opened) == 2 and all(file.closed for file in opened)
+
     @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
     def test_no_temp_file_is_not_blamed_on_the_agent(self, tmp_path: Path, run, error):
         with patch("agent_dispatch.runner.tempfile.TemporaryFile", side_effect=error(2, "no")):
@@ -2551,8 +2576,18 @@ class TestOddEnvelope:
         assert result.denied_tools == ["Bash"]
 
     def test_unreadable_nesting_is_not_a_success(self, tmp_path: Path, run):
-        result = self._run(tmp_path, run, "'[' * 200000 + ']' * 200000")
+        result = self._run(tmp_path, run, "'[' * 200000 + ']' * 200000 + ', \"x\": \"rate limit\"'")
         assert not result.success
+        assert result.error_type == "cli_error"
+        assert len(result.error) < 300
+
+    def test_a_nested_answer_is_not_cut(self, tmp_path: Path, run):
+        answer = "[" * 150 + "98765" + "]" * 150
+        line = '{"type": "result", "is_error": false, "result": ' + answer + "}"
+        cli = TestStreamPipeHandling._fake_cli(tmp_path, f"print({line!r})\n")
+        agent = AgentConfig(directory=tmp_path, timeout=10)
+        with patch("agent_dispatch.runner.shutil.which", return_value=str(cli)):
+            assert "98765" in run("test", "t", agent, Settings()).result
 
     def test_huge_integer(self, tmp_path: Path, run):
         huge = """'[{"tool_name": "Bash", "tool_input": ' + '9' * 5000 + '}]'"""
@@ -2576,6 +2611,21 @@ class TestAbsurdlyNestedJson:
         assert result.parsed_result is None
         assert result.result == "[" * depth + "]" * depth
         assert type(result).model_validate_json(result.model_dump_json()) == result
+
+    def test_a_huge_integer_does_not_become_a_string(self):
+        text = '{"counter": ' + "9" * 5000 + "}"
+        parsed = runner_module._parse_structured_response(text)
+        assert parsed is None or isinstance(parsed["counter"], int)
+
+    def test_a_deep_bare_array_is_still_a_text_answer(self, tmp_path: Path):
+        text = "[" * 100_000 + "]" * 100_000
+        done = subprocess.CompletedProcess([], 0, stdout=text, stderr="")
+        with (
+            patch("agent_dispatch.runner.shutil.which", return_value="/usr/bin/claude"),
+            patch("agent_dispatch.runner._run_captured", return_value=done),
+        ):
+            result = dispatch("test", "t", AgentConfig(directory=tmp_path), Settings())
+        assert result.success and result.result == text
 
     def test_ordinary_nesting_is_parsed(self):
         text = "[" * 60 + "1" + "]" * 60

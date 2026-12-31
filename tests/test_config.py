@@ -382,6 +382,11 @@ class TestForeignProjectFiles:
         (tmp_path / ".mcp.json").write_bytes(data + b" " * 300_000)
         assert config_module.collect_mcp_servers(tmp_path) == []
 
+    @pytest.mark.parametrize("blank", ["\u200b", "\ufeff", "\x1b"])
+    def test_an_invisible_description_is_blank(self, tmp_path: Path, blank):
+        (tmp_path / "package.json").write_text(json.dumps({"description": blank}))
+        assert auto_describe(tmp_path) == "Stack: Node.js"
+
     def test_joined_characters_survive_in_a_description(self, tmp_path: Path):
         text = "\U0001f469\u200d\U0001f4bb \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
         (tmp_path / "CLAUDE.md").write_text(text, encoding="utf-8")

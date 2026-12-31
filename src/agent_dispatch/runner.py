@@ -184,12 +184,7 @@ def _build_system_prompt(
     return "\n\n".join(parts) if parts else None
 
 
-# What is kept of a parsed value. The CLI's own envelope carries tool input, so
-# absurd nesting there must cost that field, not the paid answer next to it.
-_MAX_KEPT_DEPTH = 100
-
-
-def _encodable(value: object, room: int = _MAX_KEPT_DEPTH) -> object:
+def _encodable(value: object) -> object:
     """Replace lone surrogates in every string of a parsed JSON value.
 
     ``json.loads`` turns a ``\\udXXX`` escape without its pair into a str that
@@ -200,20 +195,31 @@ def _encodable(value: object, room: int = _MAX_KEPT_DEPTH) -> object:
     tools, and ``JobStore`` fail to persist a paid result. One total pass at the
     parse boundary keeps every downstream serializer safe.
     """
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            # Via UTF-16: each lone surrogate becomes exactly one U+FFFD.
-            return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-        return value
-    if isinstance(value, (list, dict)) and not room:
-        return None
-    if isinstance(value, list):
-        return [_encodable(item, room - 1) for item in value]
-    if isinstance(value, dict):
-        return {_encodable(k): _encodable(v, room - 1) for k, v in value.items()}
-    return value
+    # A loop, not recursion: the envelope carries tool input, and its nesting must
+    # not cost the paid answer next to it. In place: json.loads just built it.
+    root = [value]
+    stack: list[list | dict] = [root]
+    while stack:
+        node = stack.pop()
+        for key, item in list(node.items() if isinstance(node, dict) else enumerate(node)):
+            if isinstance(item, (list, dict)):
+                stack.append(item)
+            elif isinstance(item, str):
+                node[key] = _encodable_text(item)
+        if isinstance(node, dict) and any(_encodable_text(key) != key for key in node):
+            items = [(_encodable_text(key), item) for key, item in node.items()]
+            node.clear()
+            node.update(items)
+    return root[0]
+
+
+def _encodable_text(text: str) -> str:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Via UTF-16: each lone surrogate becomes exactly one U+FFFD.
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
 
 
 class _TooDeepError(json.JSONDecodeError):
@@ -228,14 +234,14 @@ def _parse_int(digits: str) -> int | str:
         return digits
 
 
-def _loads(text: str) -> object:
+def _loads(text: str, parse_int: Callable[[str], object] = _parse_int) -> object:
     """``json.loads`` for untrusted CLI/agent text; see :func:`_encodable`.
 
     Absurd nesting raises RecursionError, which no handler of a parse failure
     expects: it is reported as one, so the raw text is kept instead.
     """
     try:
-        return _encodable(json.loads(text, parse_int=_parse_int))
+        return _encodable(json.loads(text, parse_int=parse_int))
     except RecursionError:
         raise _TooDeepError("nested too deeply", "", 0) from None
 
@@ -280,7 +286,8 @@ def _parse_structured_response(text: str) -> object | None:
                 lines = lines[:-1]
             candidate = "\n".join(lines).strip()
     try:
-        value = _loads(candidate)
+        # Strict: digits must not come back as a string in a structured answer.
+        value = _loads(candidate, parse_int=int)
     except (json.JSONDecodeError, ValueError):
         return None
     return None if _nested_deeper_than(value, _MAX_JSON_DEPTH) else value
@@ -1283,21 +1290,21 @@ def _prompt_file(prompt: str) -> IO[bytes]:
     and the child gets EOF by itself. It is unlinked and owner-only.
     """
     data = prompt.encode("utf-8", errors="replace")
-    problem: OSError | None = None
+    problem = ""
     # The usual directory can vanish under a server that runs for days, and
     # tempfile remembers it for the life of the process: ours is the second try.
     for directory in (None, config_path().parent):
         try:
             file = tempfile.TemporaryFile(dir=directory)
         except OSError as e:
-            problem = e
+            problem = str(e)  # not `e`: its traceback would keep the prompt alive
             continue
         try:
             file.write(data)
             file.seek(0)
             return file
         except OSError as e:
-            problem = e
+            problem = str(e)
             _close_quiet(file)
     # A plain OSError on purpose: a missing or read-only temp directory is
     # neither "agent not found" nor a permission the agent lacks.
@@ -1622,10 +1629,20 @@ def dispatch(
     except json.JSONDecodeError as e:
         # Fallback: treat stdout as plain text
         text = proc.stdout.strip()
+        if isinstance(e, _TooDeepError) and text.startswith("{"):
+            # The CLI's own result object, unreadable: neither a text answer nor
+            # an error message to classify.
+            return DispatchResult(
+                agent=agent_name,
+                success=False,
+                result=text,
+                session_id=session_uuid,
+                error="claude returned JSON nested too deeply to read; it is in `result` as is",
+                error_type="cli_error",
+            )
         # rc=0 with no output at all is a swallowed failure, not an empty
         # answer — reporting success would also cache "" for the whole TTL.
-        # Unreadable JSON is not a text answer either.
-        success = proc.returncode == 0 and bool(text) and not isinstance(e, _TooDeepError)
+        success = proc.returncode == 0 and bool(text)
         if success:
             text, outcome = _split_outcome(text)
             parsed = _parse_structured_response(text) if response_format == "json" else None

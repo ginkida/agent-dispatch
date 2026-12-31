@@ -444,7 +444,9 @@ def auto_describe(directory: Path) -> str:
 
     # Text of the project's own files so far: it goes to a terminal, into
     # agents.yaml and into every list_agents answer.
-    parts = [p for part in parts if (p := printable(part)[:_MAX_DESCRIPTION_PART_CHARS])]
+    # A part with nothing visible in it (a BOM, a zero-width space) is blank.
+    parts = [printable(part)[:_MAX_DESCRIPTION_PART_CHARS] for part in parts]
+    parts = [part for part in parts if any(ch.isprintable() and ch != " " for ch in part)]
 
     # MCP servers — critical for understanding what tools this agent has
     servers = _collect_mcp_servers(directory)
