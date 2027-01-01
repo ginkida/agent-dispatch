@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.2] - 2027-01-01
+
+### Security
+- `update_agent` and `add_agent` took these for a narrower limit, and refuse them now:
+  - a deny rule with `!`, such as `Read(!.env)`, which cancels the deny rules
+    before it. Rules without `!` can still be added after the existing list.
+  - `Edit` in place of `Edit(path)`, and the same for `Read` and `WebFetch`. With a
+    path the rule covers other tools too, such as `Write`. This holds for
+    `allowed_tools` as well: `Edit(path)` is not narrower than `Edit`.
+  - `Bash(curl *)` in place of an allowed `Bash`, unless the agent's mode is
+    `default`, `acceptEdits`, `dontAsk` or `bypassPermissions`. In auto and plan mode
+    a classifier reviews the commands of a bare `Bash`, but not those of such a rule.
+  - `permission_mode: plan` for an agent in another mode or in none. Where auto mode
+    is available, the classifier can approve shell commands in plan mode. Only
+    `bypassPermissions` can still be changed to `plan`.
+  - `default` in place of `auto` or `dontAsk`.
+  - an `allowed_tools` list without its `!` rule, or with that rule moved.
+- `add_agent` checks the main checkout of a git worktree too: Claude Code runs the
+  hooks in its `.claude/settings.local.json`. A `.git` file or link that git itself
+  would not write is refused.
+- In `add_agent`, trust in a folder no longer covers a git repository inside it, such
+  as a clone or a submodule. Claude Code asks about those separately.
+
+### Fixed
+- `add_agent` accepts a trusted folder when it is a worktree of a trusted repository,
+  or when its path is written in another letter case or Unicode form.
+- `add_agent` works when Claude Code's own folder cannot be read. That counts as no trust.
+- `update_agent` accepts `dontAsk` in place of `default` or `acceptEdits`.
+- The command in a refusal of `update_agent` has everything the call asked for. It
+  left out the budget, timeout, model, description, labels and instructions.
+- A refused `add_agent` gives one `agent-dispatch add` command for the whole request.
+  Before, the hint said to repeat the call without the refused fields first.
+- That command names a relative `AGENT_DISPATCH_CONFIG` by its full path.
+- `" none "` with spaces clears a field in `update_agent`, as in the CLI.
+
 ## [0.21.1] - 2027-01-01
 
 ### Security
@@ -1150,7 +1185,8 @@ cache bounding, and stale-job recovery.
 - Dependabot for `pip` + `github-actions`, GitHub Actions pinned to
   commit SHAs for supply-chain integrity.
 
-[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.21.1...HEAD
+[Unreleased]: https://github.com/ginkida/agent-dispatch/compare/v0.21.2...HEAD
+[0.21.2]: https://github.com/ginkida/agent-dispatch/compare/v0.21.1...v0.21.2
 [0.21.1]: https://github.com/ginkida/agent-dispatch/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/ginkida/agent-dispatch/compare/v0.20.2...v0.21.0
 [0.20.2]: https://github.com/ginkida/agent-dispatch/compare/v0.20.1...v0.20.2

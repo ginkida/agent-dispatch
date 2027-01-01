@@ -12,8 +12,9 @@ import shlex
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -1997,7 +1998,7 @@ async def add_agent(
         max_budget_usd: Max cost in USD per dispatch. 0 or omitted inherits
             settings.default_max_budget_usd — that is "no limit" only when the
             setting is unset too.
-        permission_mode: Permission mode for the claude CLI (e.g. plan). Leave
+        permission_mode: Permission mode for the claude CLI. Leave
             empty for the settings default. Unless the settings allow it,
             anything wider than the defaults is refused here, in this field and
             the next two: the user grants it in a terminal.
@@ -2019,8 +2020,6 @@ async def add_agent(
         validate_agent_name(name)
     except ValueError as e:
         return _dumps({"error": str(e)})
-
-    from pathlib import Path
 
     try:
         # expanduser raises RuntimeError for an unresolvable "~unknown-user",
@@ -2067,11 +2066,10 @@ async def add_agent(
             risky_capabilities=parsed_risky_capabilities,
             instructions=instructions.strip(),
         )
-        asked = [f for f in _PERMISSION_FIELDS if getattr(added, f) is not None]
         bare = AgentConfig(directory=dir_path)
         if err := _refuse_untrusted(name, bare, added, config):
             return err
-        if err := _refuse_raise(name, bare, added, config, asked, True):
+        if err := _refuse_raise(name, bare, added, config):
             return err
         config.agents[name] = added
         save_config(config)
@@ -2230,47 +2228,72 @@ def _refuse_raise(
     before: AgentConfig,
     after: AgentConfig,
     config: DispatchConfig,
-    asked: list[str],
-    new: bool = False,
+    updated: list[str] | None = None,
 ) -> str | None:
     """Error JSON when a tool call would widen an agent's permissions, else None.
 
     A guard rail, not a boundary: a session that can run shell commands can run
     the CLI too. But that command goes through the user's own permission prompt
-    and says what it does.
+    and says what it does. *updated* are the fields of an update, None for a new agent.
     """
     if config.settings.mcp_can_raise_permissions:
         return None
     raised = raised_permissions(before, after, config.settings)
     if not raised:
         return None
-    # Every permission field of the request, not only the raised ones: a limit
-    # asked for in the same call must not get lost on the way to the terminal.
-    command = ["agent-dispatch", "update", name]
-    for field in [f for f in _PERMISSION_FIELDS if f in asked]:
-        value = getattr(after, field)
-        # The CLI reads "none" as "use the default" and "," as an empty list.
-        text = (",".join(value) or ",") if isinstance(value, list) else (value or "none")
-        command += ["--" + field.replace("_", "-"), text]
-    # Only the raised ones here: until the user agrees, the limits must hold.
-    first = f"Repeat add_agent without {', '.join(raised)}. " if new else ""
-    ask = f"{first}If the user agrees, they run this {_in_terminal(command)}"
+    # Everything in the request, not only the raised fields: a limit asked for in
+    # the same call must not get lost on the way to the terminal.
+    if updated is None:
+        command = _add_command(name, after)
+    else:
+        command = ["agent-dispatch", "update", name, *_cli_options(after, updated)]
     return _dumps(
         {
-            "error": f"Not changed: this would give agent '{name}' more permissions "
-            f"({', '.join(raised)}), which only the user can do.",
+            "error": f"Not {'added' if updated is None else 'changed'}: this would give agent "
+            f"'{name}' more permissions ({', '.join(raised)}), which only the user can do.",
             "raised": raised,
-            "hint": ask,
+            "hint": f"If the user agrees, they run this {_in_terminal(command)}",
         },
         indent=2,
     )
 
 
+def _cli_options(agent: AgentConfig, fields: Iterable[str]) -> list[str]:
+    """The `add` / `update` options that set *fields* to what they are in *agent*."""
+    options = []
+    for field in fields:
+        value = getattr(agent, field)
+        if field == "max_budget_usd":
+            text = str(value or 0)  # 0 clears it
+        elif isinstance(value, list):
+            # "," is an empty list and "none" the default, so a lone "none" needs a comma.
+            text = ",".join(value)
+            text += "," if text.lower() in ("", "none") else ""
+        else:
+            text = "none" if value in (None, "") else str(value)
+        options.append(f"--{field.replace('_', '-')}={text}")
+    return options
+
+
+def _add_command(name: str, agent: AgentConfig) -> list[str]:
+    fields = ["description", "timeout"]
+    fields += [f for f in ("max_budget_usd", *_PERMISSION_FIELDS) if getattr(agent, f) is not None]
+    fields += [
+        f for f in ("capabilities", "risky_capabilities", "instructions") if getattr(agent, f)
+    ]
+    return ["agent-dispatch", "add", name, str(agent.directory), *_cli_options(agent, fields)]
+
+
 def _in_terminal(command: list[str]) -> str:
-    # A terminal without the server's setting would change another config file.
+    # A terminal without the server's setting would change another config file,
+    # and so would one in another folder if the path is relative.
     own = os.environ.get("AGENT_DISPATCH_CONFIG")
-    where = f"with AGENT_DISPATCH_CONFIG={own} set, " if own else ""
-    return f"{where}in a terminal: {shlex.join(command)}"
+    if not own:
+        return f"in a terminal: {shlex.join(command)}"
+    # abspath() takes ".." off the text, which is wrong after a link, except on
+    # Windows, where the system does the same and absolute() leaves "C:x" as it is.
+    path = os.path.abspath(own) if os.name == "nt" else Path(own).absolute()
+    return f"with AGENT_DISPATCH_CONFIG={path} set, in a terminal: {shlex.join(command)}"
 
 
 def _refuse_untrusted(
@@ -2282,29 +2305,12 @@ def _refuse_untrusted(
     if not (found := untrusted_project_files(agent.directory)):
         return None
     raised = raised_permissions(bare, agent, config.settings)
-    # The whole request: a limit or a standing order must not get lost.
-    options = {
-        "description": agent.description,
-        "timeout": agent.timeout,
-        "max-budget-usd": agent.max_budget_usd,
-        "permission-mode": agent.permission_mode,
-        "allowed-tools": agent.allowed_tools,
-        "disallowed-tools": agent.disallowed_tools,
-        "capabilities": agent.capabilities or None,
-        "risky-capabilities": agent.risky_capabilities or None,
-        "instructions": agent.instructions or None,
-    }
-    command = ["agent-dispatch", "add", name, str(agent.directory)]
-    for option, value in options.items():
-        if value is not None:
-            text = (",".join(value) or ",") if isinstance(value, list) else str(value)
-            command.append(f"--{option}={text}")
     refusal: dict = {
         "error": f"Not added: the user has not trusted {agent.directory} in Claude Code, "
         "and a dispatch would run the hooks set there.",
         "untrusted": [str(path) for path in found],
         "hint": "The user should look at these files. If they trust them, they run this "
-        + _in_terminal(command),
+        + _in_terminal(_add_command(name, agent)),
     }
     if raised:
         refusal["error"] += f" It would also get wider permissions ({', '.join(raised)})."
@@ -2344,7 +2350,7 @@ def _apply_agent_updates(
     if max_budget_usd:
         agent.max_budget_usd = None if max_budget_usd < 0 else max_budget_usd
         updated.append("max_budget_usd")
-    if model:
+    if model := model.strip():
         agent.model = None if model.lower() == "none" else model
         updated.append("model")
     if permission_mode:
@@ -2354,23 +2360,24 @@ def _apply_agent_updates(
             warnings.append(warning)
         updated.append("permission_mode")
     if allowed_tools:
-        if allowed_tools.lower() == "none":
+        if allowed_tools.strip().lower() == "none":
             agent.allowed_tools = None
         else:
             agent.allowed_tools = [t.strip() for t in allowed_tools.split(",") if t.strip()]
         updated.append("allowed_tools")
     if disallowed_tools:
-        if disallowed_tools.lower() == "none":
+        if disallowed_tools.strip().lower() == "none":
             agent.disallowed_tools = None
         else:
             agent.disallowed_tools = _parse_csv(disallowed_tools)
         updated.append("disallowed_tools")
     if capabilities:
-        agent.capabilities = [] if capabilities.lower() == "none" else _parse_csv(capabilities)
+        cleared = capabilities.strip().lower() == "none"
+        agent.capabilities = [] if cleared else _parse_csv(capabilities)
         updated.append("capabilities")
     if risky_capabilities:
         agent.risky_capabilities = (
-            [] if risky_capabilities.lower() == "none" else _parse_csv(risky_capabilities)
+            [] if risky_capabilities.strip().lower() == "none" else _parse_csv(risky_capabilities)
         )
         updated.append("risky_capabilities")
     if instructions.strip():
